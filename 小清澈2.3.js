@@ -2,7 +2,7 @@
 // @name         小清澈-接入AI聊天（直连独立版·沉浸式陪伴）
 // @author       bilibili@嗅尘紫蝶
 // @version      2.3.0
-// @description  直连 DeepSeek/OpenAI 兼容接口的海豹 JS 插件（不依赖任何本地服务器）。支持 .ai 指令、自动唤起、连续对话模式、多人格切换（仅预设）、触发词(keywordPrefix)、图片识别(视觉API直连)、URL 网页读取。沉浸式陪伴：私聊恒免触发词且不拼接@前缀；群聊默认免触发词自由对话，master 可用 .ai on 切回免触发词、.ai off 启用触发词机制。注意：与微信小程序共享上下文为服务器版专属能力，本直连版不支持；自定义人格为服务器版专属，本版仅保留预设人格。
+// @description  直连 DeepSeek/OpenAI 兼容接口的海豹 JS 插件（不依赖任何本地服务器）。支持 .ai 指令、自动唤起、连续对话模式、多人格切换（仅预设）、触发词(keywordPrefix)、图片识别(视觉API直连)、URL 网页读取。沉浸式陪伴：私聊恒免触发词且不拼接@前缀；群聊默认需触发词（并以图片白名单准入，须由已触发的用户发出），master 可用 .ai on 切到免触发词、.ai off 回到触发词机制。注意：与微信小程序共享上下文为服务器版专属能力，本直连版不支持；自定义人格为服务器版专属，本版仅保留预设人格。
 // @timestamp    2026-09-07
 // @license      MIT
 // ==/UserScript==
@@ -14,11 +14,17 @@
 //   另：清理未使用的 stripPrefix。
 //
 // 触发词机制调整（本次）：
-//   - .ai on  = 群聊免触发词，直接对话（默认状态）
-//   - .ai off = 群聊启用触发词机制，须以 keywordPrefix（默认"小清澈，"）开头才会回应
+//   - .ai on  = 群聊免触发词，直接对话
+//   - .ai off = 群聊启用触发词机制，须以 keywordPrefix（默认"小清澈，"）开头才会回应（默认状态）
 //   - 该开关原控制的"是否回应"功能改为恒定开启：群聊始终会应答，on/off 只决定要不要喊名字
 //   - 私聊回复不再拼接 "@昵称 " 前缀，与群聊区分开（私聊本就是一对一，@ 属于冗余噪声）
-//   - 触发词模式下，直接发图片仍可免触发词唤起（发图本身已是指向 AI 的明确意图）
+//
+// 图片白名单（本次）：
+//   - 群聊处于触发词模式时，图片不再无条件豁免，改为白名单准入：
+//     只有本轮对话中"触发过触发词（或 @ 了小清澈）"的用户所发的图片才会被识别并送入对话
+//   - 免触发词模式与私聊不受限制，全部图片照常接受
+//   - 白名单生命周期与消息缓冲区一致：一轮对话结算后随缓冲区一起清空，下一轮需重新触发
+//   - 连续对话激活期间由 isContinuous 直接放行，不受白名单影响
 
 (() => {
   const EXT_NAME = "AiChat";
@@ -210,7 +216,7 @@
   // ══════════════════════════════════════
   //  沉浸式开关解析
   //  私聊：恒免触发词，continuous / image / url 全部开启（忽略全局配置，保证沉浸感）
-  //  群聊：始终应答；.ai on = 免触发词（默认），.ai off = 必须带 keywordPrefix
+  //  群聊：始终应答；.ai on = 免触发词，.ai off = 必须带 keywordPrefix（默认）
   // ══════════════════════════════════════
   function resolveSwitches(ext, ctx, msg) {
     const c = cfg(ext);
@@ -223,8 +229,8 @@
     const free = loadFreeTalk(ext, scope);
     return {
       isPrivate: false,
-      // 群聊一律应答，开关只决定"要不要喊名字"
-      needPrefix: free === null ? false : !free,
+      // 群聊一律应答，开关只决定"要不要喊名字"；未设置时默认需要触发词
+      needPrefix: free === null ? true : !free,
       continuous: c.continuousConversationEnabled,
       image: c.imageRecognitionEnabled,
       url: c.urlReadingEnabled,
@@ -450,6 +456,27 @@
   }
 
   /**
+   * 剔除文本中的图片CQ码（其余CQ码原样保留）
+   * 用于图片未获准入时：既不调用视觉API，也不把无意义的 [CQ:image,...] 喂给模型
+   */
+  function stripImages(text) {
+    var segments = transformTextToArray(text);
+    var out = "";
+    for (var i = 0; i < segments.length; i++) {
+      var seg = segments[i];
+      if (seg.type === "image") continue;
+      if (seg.type === "text") {
+        out += seg.data.text;
+        continue;
+      }
+      var params = [];
+      for (var key in seg.data) params.push(key + "=" + seg.data[key]);
+      out += "[CQ:" + seg.type + (params.length > 0 ? "," + params.join(",") : "") + "]";
+    }
+    return out;
+  }
+
+  /**
    * 图片转文字 — 将图片发送到视觉API进行识别（直连，不依赖本地服务器）
    */
   async function imageToText(imageUrl, prompt, c) {
@@ -654,12 +681,15 @@
 
   /**
    * 统一预处理：图片识别 + URL 读取，返回最终文本与 hasImages
+   * @param imageAllowed 显式指定本条消息的图片是否准入（undefined 时回退到 sw.image）
+   *                     用于在入队前就拦截未获准用户的图片，避免浪费视觉API调用
    */
-  async function preprocessMessage(text, sw, c) {
+  async function preprocessMessage(text, sw, c, imageAllowed) {
     let out = text;
     let hasImages = false;
-    if (sw.image) {
-      const r = await processMessageWithImages(out, c, sw.image);
+    const imageOn = imageAllowed === undefined ? sw.image : (sw.image && !!imageAllowed);
+    if (imageOn) {
+      const r = await processMessageWithImages(out, c, true);
       out = r.text;
       hasImages = r.hasImages;
     }
@@ -675,7 +705,7 @@
   // ══════════════════════════════════════
   const cmdAi = seal.ext.newCmdItemInfo();
   cmdAi.name = "ai";
-  cmdAi.help = "向 DeepSeek/OpenAI 兼容接口发送消息，格式：.ai 你的问题；支持 .ai reset 清空记录，.ai stop 退出连续对话模式，.ai on 群聊免触发词直接对话（默认），.ai off 群聊启用触发词机制（须以「小清澈，」开头），.ai persona <人格名> 切换人格，.ai list 查看可用人格，.ai img [提示词] 识别图片。私聊中陪伴始终开启且免触发词。";
+  cmdAi.help = "向 DeepSeek/OpenAI 兼容接口发送消息，格式：.ai 你的问题；支持 .ai reset 清空记录，.ai stop 退出连续对话模式，.ai on 群聊免触发词直接对话，.ai off 群聊启用触发词机制（默认，须以「小清澈，」开头，且只识别已触发用户的图片），.ai persona <人格名> 切换人格，.ai list 查看可用人格，.ai img [提示词] 识别图片。私聊中陪伴始终开启且免触发词。";
   cmdAi.solve = function (ctx, msg, cmdArgs) {
     const first = cmdArgs.getArgN(1);
     if (!first || first === "help") {
@@ -700,7 +730,7 @@
         seal.replyToSender(ctx, msg, "Ciallo～(∠・ω< )⌒★我一直都在喔~");
       } else {
         saveFreeTalk(ext, scope, true);
-        seal.replyToSender(ctx, msg, "小清澈揉了揉惺忪睡眼，向你露出朦胧的微笑。此后不用喊我，我也会应答啦~");
+        seal.replyToSender(ctx, msg, "小清澈揉了揉惺忪睡眼，向你露出朦胧的微笑。此后不用喊我，我也会应答啦~（图片也照收不误）");
       }
       return seal.ext.newCmdExecuteResult(true);
     }
@@ -711,7 +741,7 @@
         seal.replyToSender(ctx, msg, "Ciallo～(∠・ω< )⌒★我一直都在喔，这里不用喊我的名字~");
       } else {
         saveFreeTalk(ext, scope, false);
-        seal.replyToSender(ctx, msg, "小清澈撑着脑袋，静静地凝望。此后要先用「" + cfg(ext).keywordPrefix + "」唤我，我才会搭话喔。");
+        seal.replyToSender(ctx, msg, "小清澈撑着脑袋，静静地凝望。此后要先唤我一声，我才会搭话，也只看你发的图喔。");
       }
       return seal.ext.newCmdExecuteResult(true);
     }
@@ -761,7 +791,8 @@
     const userNickname = msg.sender.card || msg.sender.nickname || "";
     const groupAtPrefix = (msg.messageType === "group" && userNickname) ? `@${userNickname} ` : "";
     const rawText = getRestArgsText(cmdArgs, 1);
-    preprocessMessage(rawText, sw, c).then(function (r) {
+    // 显式使用 .ai 指令属于明确意图，图片一律准入
+    preprocessMessage(rawText, sw, c, true).then(function (r) {
       callAi(ctx, msg, ext, r.text, true, groupAtPrefix);
     });
     return seal.ext.newCmdExecuteResult(true);
@@ -799,54 +830,63 @@
     // 群聊一律应答（原"是否回应"开关已恒定开启），这里不再做 autoReply 拦截
     const sw = resolveSwitches(ext, ctx, msg);
 
-    // 初始化缓冲区（含白名单）
+    // 初始化缓冲区（verifiedUsers = @校验白名单；triggeredUsers = 图片白名单）
     if (!chatBuffers[bufferKey]) {
       chatBuffers[bufferKey] = {
         messages: [],
         lastActiveTime: now,
         senders: [],
         verifiedUsers: new Set(),
+        triggeredUsers: new Set(),
       };
     }
 
     const buffer = chatBuffers[bufferKey];
+    if (!buffer.triggeredUsers) buffer.triggeredUsers = new Set();
 
     // @检测：兼容 CQ码 与 纯文本 的@检测
     const cqAtMatch = text.match(/^\[CQ:at,qq=(\d+)\]/);
     const textAtMatch = !cqAtMatch && text.match(/^@(\S+)/);
     const isAtMsg = !!(cqAtMatch || textAtMatch);
 
-    // 仅当用户未在白名单中 且 消息以@开头时，才进行检查
-    if (isAtMsg && !buffer.verifiedUsers.has(userId)) {
-      let isAtSelf = false;
-
-      if (cqAtMatch) {
-        const atQq = cqAtMatch[1];
-        const claritasQq = "100000004"; // 小清澈的QQ号，请根据实际情况修改
-        isAtSelf = (atQq === claritasQq) || (atQq === userId);
-      } else if (textAtMatch) {
-        const atName = textAtMatch[1];
-        // \b 词边界对 CJK 失效，用 $ 锚定（atName 已是 \S+ 截出的纯 token）
-        isAtSelf = /^(Claritas-小清澈|小清澈)$/.test(atName);
-      }
-
-      const hasTriggerPrefix = sw.prefix && startsWithPrefix(text, sw.prefix);
-
-      // 未@小清澈/自己，且未命中触发词 → 判定为@他人，拦截
-      if (!isAtSelf && !hasTriggerPrefix) {
-        console.log(`【调试】用户 ${userNickname} 的消息未命中任何唤醒条件且@了他人，已拦截: "${text}"`);
-        return;
-      }
+    let isAtSelf = false;
+    if (cqAtMatch) {
+      const atQq = cqAtMatch[1];
+      const claritasQq = "100000004"; // 小清澈的QQ号，请根据实际情况修改
+      isAtSelf = (atQq === claritasQq) || (atQq === userId);
+    } else if (textAtMatch) {
+      const atName = textAtMatch[1];
+      // \b 词边界对 CJK 失效，用 $ 锚定（atName 已是 \S+ 截出的纯 token）
+      isAtSelf = /^(Claritas-小清澈|小清澈)$/.test(atName);
     }
 
-    // 通过校验（或非@消息）后，将用户加入白名单
+    const hasTriggerPrefix = !!sw.prefix && startsWithPrefix(text, sw.prefix);
+
+    // 仅当用户未在校验白名单中、消息以@开头、且@的不是小清澈/自己、又没带触发词 → 判定为@他人，拦截
+    if (isAtMsg && !isAtSelf && !hasTriggerPrefix && !buffer.verifiedUsers.has(userId)) {
+      console.log(`【调试】用户 ${userNickname} 的消息未命中任何唤醒条件且@了他人，已拦截: "${text}"`);
+      return;
+    }
+
+    // 通过校验（或非@消息）后，将用户加入 @ 校验白名单
     buffer.verifiedUsers.add(userId);
 
-    // 图片识别 + URL 读取 预处理（私聊强制开启；群聊按开关）
-    preprocessMessage(text, sw, c).then(function (r) {
+    // 图片白名单：命中触发词 / @了小清澈 / 连续对话进行中 / 当前场景本就免触发词
+    // → 该用户本轮所发的图片可被接受。否则直接在入队前剔除，不浪费视觉API调用
+    const continuousNow = sw.continuous
+      ? isContinuousActive(ext, scopeKey(ctx, msg), now, c.continuousConversationTimeoutSeconds)
+      : false;
+    const imageAllowed = !sw.needPrefix || hasTriggerPrefix || isAtSelf || continuousNow;
+    if (imageAllowed) {
+      buffer.triggeredUsers.add(userId);
+    }
+
+    // 图片识别 + URL 读取 预处理（私聊强制开启；群聊按开关；未获准入的用户图片直接剔除）
+    preprocessMessage(text, sw, c, imageAllowed).then(function (r) {
       buffer.messages.push({
         sender: userNickname,
-        content: r.text,
+        userId: userId,
+        content: imageAllowed ? r.text : stripImages(r.text),
         timestamp: now,
         hasImages: r.hasImages,
       });
@@ -924,8 +964,13 @@
         const hasPrefix = !sw.needPrefix || !sw.prefix || startsWithPrefix(firstMsgContent, sw.prefix);
         console.log(`【调试】触发词检查结果: ${hasPrefix} (需触发词: ${sw.needPrefix}, 首条消息: "${firstMsgContent}", 期待前缀: "${sw.prefix}")`);
 
-        // 检查是否有图片（图片消息无需触发词，即便处于触发词模式）
-        const hasImages = currentBuffer.messages.some(function (m) { return m.hasImages; });
+        // 检查是否有图片：仅统计"图片白名单内用户"所发的图片
+        // 触发词模式下，没喊过名字的人直接甩图不会被接受
+        const triggered = currentBuffer.triggeredUsers || new Set();
+        const hasImages = currentBuffer.messages.some(function (m) {
+          return m.hasImages && triggered.has(m.userId);
+        });
+        console.log(`【调试】图片白名单: [${Array.from(triggered).join(",")}]，本轮接受图片: ${hasImages}`);
 
         // 核心拦截逻辑：非连续 + 无触发词 + 无图片 → 拦截并清空
         if (!isContinuous && !hasPrefix && !hasImages) {

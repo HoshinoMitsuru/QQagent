@@ -260,22 +260,22 @@ case("确认提示标题：extra 什么都没有 → 空串（上层显示「未
 print("§4 open_chat 白名单闸（实测授权：仅「测试群B」「本人」）")
 ALLOW = ["测试群B", "本人"]
 b, ex, payloads = make_brain([
-    ai_msg(tool_calls=[tc("o1", "open_chat", {"name": "嗅尘紫蝶"})]),
+    ai_msg(tool_calls=[tc("o1", "open_chat", {"name": "测试目标A"})]),
     ai_msg(content="被拦了。"),
 ], allow=ALLOW)
-r = b.run(ex, "找嗅尘紫蝶")
+r = b.run(ex, "找测试目标A")
 tool_msg = find_tool_msg(payloads[1]["messages"], "o1")
 case("名单外目标被拦（E-CU-004）且原语没被调",
      json.loads(tool_msg["content"])["error"]["code"] == "E-CU-004"
      and not any(c[0] == "open_chat" for c in ex.calls), str(ex.calls))
 
 b, ex, payloads = make_brain([
-    ai_msg(tool_calls=[tc("o2", "open_chat", {"name": "[已脱敏]"})]),
+    ai_msg(tool_calls=[tc("o2", "open_chat", {"name": "本"})]),
     ai_msg(content="已切过去。"),
 ], allow=ALLOW)
 r = b.run(ex, "找本人")
 case("名单内目标（子串）放行",
-     r["ok"] and ("open_chat", "[已脱敏]", -1) in ex.calls, str(ex.calls))
+     r["ok"] and ("open_chat", "本", -1) in ex.calls, str(ex.calls))
 
 b, ex, payloads = make_brain([
     ai_msg(tool_calls=[tc("l1", "list_sessions", {})]),

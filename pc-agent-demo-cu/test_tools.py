@@ -119,9 +119,9 @@ r = dispatch(ex, "list_sessions", {})
 case("list_sessions 信封",
      r["ok"] and r["tool"] == "list_sessions" and r["count"] == 2
      and r["sessions"][1]["is_group"] is True, str(r))
-r = dispatch(ex, "open_chat", {"name": "[已脱敏]"})
+r = dispatch(ex, "open_chat", {"name": "本"})
 case("open_chat 透传 name（index 缺省 = -1 未指定）",
-     r["ok"] and ex.calls[-1] == ("open_chat", "[已脱敏]", -1) and r["opened"] == "[已脱敏]", str(r))
+     r["ok"] and ex.calls[-1] == ("open_chat", "本", -1) and r["opened"] == "本", str(r))
 r = dispatch(ex, "open_chat", {"index": 2})
 case("open_chat 透传 index", ex.calls[-1] == ("open_chat", "", 2), str(ex.calls[-1]))
 r = dispatch(ex, "open_chat", {"index": 0})

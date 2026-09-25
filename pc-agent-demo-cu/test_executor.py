@@ -143,7 +143,7 @@ case("字段映射正确",
      cards[0] == SessionInfo(index=0, name="本人", unread=2, is_group=False)
      and cards[1].is_group is True, str(cards))
 case("open_chat 按名字子串命中",
-     ex_attach.open_chat("[已脱敏]").get("opened") == "本人", "")
+     ex_attach.open_chat("本").get("opened") == "本人", "")
 case("open_chat index=0 是合法序号（列表第一条）",
      ex_attach.open_chat(index=0).get("opened") == "本人", "")
 case("open_chat 名字无匹配抛 E-CU-005",
@@ -159,7 +159,7 @@ def override_ns(base, **kw):
 
 ca.qqid = override_ns(_stub_qqid, switch_session=lambda card, win: False)
 case("切换失败（标题没变）抛 E-FG-004",
-     expect_code(lambda: ex_attach.open_chat("[已脱敏]"), "E-FG-004"), "")
+     expect_code(lambda: ex_attach.open_chat("本"), "E-FG-004"), "")
 ca.qqid = _stub_qqid
 # 附着失败 → diagnose_attach 的精确码上抛（定位已统一走 QQWindow.attach）
 ex_attach._attached = False
@@ -208,7 +208,7 @@ hx = create_executor("hosted", {})
 case("hosted list_sessions 映射",
      hx.list_sessions() == [SessionInfo(0, "本人", 3, False)], "")
 case("hosted open_chat 回传目标",
-     hx.open_chat("[已脱敏]").get("opened") == "本人", "")
+     hx.open_chat("本").get("opened") == "本人", "")
 msgs = hx.read_recent(12)
 case("hosted read_recent 过滤掉 key/rect 等内部字段",
      len(msgs) == 1 and msgs[0] == ChatMessage(

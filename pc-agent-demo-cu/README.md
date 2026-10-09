@@ -351,7 +351,7 @@ qq-agent.exe --run-qqid  ...  把自己当 qqid.py 跑
 | ① 定位 QQ | 自动查找 | 顺序：手动指定 → 注册表 → 常见目录 → **盘根**（本机 `D:\QQ.exe` 靠这条） |
 | ② 启动 QQ | 带 `--force-renderer-accessibility` 拉起 | 只在 QQ 完全没在跑时可用；登录由用户自己做 |
 | ③ 体检 | 判「无障碍树读不读得到」 | **不看命令行猜**，见下 |
-| ④ 填参数 | 6 组配置 + 运行环境 | API Key 只写 `secrets.local.json` |
+| ④ 填参数 | 6 组配置 + 运行环境 | API Key 写进 `config.json`（该文件被 gitignore） |
 | ⑤ 开始常驻 | 先只读、后真发 | 停止走「哨兵文件」而不是 Ctrl+C，见下 |
 
 ### 界面上的第六步：隐藏桌面面板（R4 独有）
@@ -404,8 +404,8 @@ V2 多了一张卡：**隐藏桌面（独立 profile）**。两者**互斥**（�
 
 | 文件 | 位置 | 能不能公开 |
 |---|---|---|
-| `config.json` | 全部行为参数 | 可以（注释键都会被保留） |
-| `secrets.local.json` | API Key | **不可以**，已被 `.gitignore` 排除 |
+| `config.json` | 全部行为参数 + **API Key（唯一主存储）** | 不可公开，已被 `.gitignore` 排除 |
+| `secrets.local.json` | pc-agent-demo-*/secrets.local.json（**只读后备**，新版不再写入） | 本来也不可公开，已 ignore |
 | `app-settings.json` | 壳自己的设置（QQ 路径、端口） | 可以 |
 
 界面回显 Key 永远是掩码，接口也不会把明文吐回来 —— `test_ui.py` 里有专门的用例守着。
@@ -804,11 +804,11 @@ python test_errors.py     # 179 条：目录完整性 / 异常映射 / LLM 分�
 | **`qq-agent.spec`** | PyInstaller 打包配置（单文件/windowed/UAC 清单/隐式导入） |
 | **`build.bat`** | 一键构建；自动挑一个装齐依赖的解释器 |
 | **`run_ui.bat`** | 源码模式启动控制台 |
-| **`test_ui.py`** | **控制台端到端测试**（101 条：令牌、配置往返、密钥隔离、进程托管、互斥、SSE、UIA 线程、托盘） |
-| **`test_exe.py`** | **打包产物验收**（38 条：真 exe、冻结后的数据目录、exe 自调用、退出） |
+| **`test_ui.py`** | **控制台端到端测试**（128 条：令牌、配置往返、密钥收拢、恢复默认保 Key、进程托管、互斥、SSE、UIA 线程、托盘） |
+| **`test_exe.py`** | **打包产物验收**（52 条：真 exe、冻结后的数据目录、exe 自调用、退出） |
 | **`EXE使用说明.md`** | **给最终用户的手册**（五步流程、VM 加固、排错表） |
-| `config.json` | 配置（模型、提示词、防抖/连续对话/持久化、identity、queue、discovery） |
-| `secrets.local.json` | **本地敏感信息文件**（密钥），已被 `.gitignore` 排除，不进仓库 |
+| `config.json` | 配置（模型、提示词、防抖/连续对话/持久化、identity、queue、discovery、memory）+ **API Key**，已被 `.gitignore` 排除 |
+| `secrets.local.json` | 旧版敏感信息文件（密钥），**只读后备**：`resolve_api_key` 仍读，但界面填的 Key 不再写入 |
 | `secrets.example.json` | 上面那个文件的**模板**（不含真密钥），可以入库 |
 | `state/conversations.json` | 运行期自动生成：按会话隔离的上下文（同样被 ignore） |
 | `state/uid-map.json` | 运行期自动生成：`显示名 → QQ号` 映射（同样被 ignore） |
@@ -821,19 +821,32 @@ python test_errors.py     # 179 条：目录完整性 / 异常映射 / LLM 分�
 
 ### 密钥怎么放（重要）
 
-`config.json` 里**不要**填 `llm.api_key` —— 本仓库会推到公开 Gitee。
-密钥单独放在 `pc-agent-demo/secrets.local.json`：
+**2026-09-28 起：密钥就只有一处 —— `config.json` 的 `llm.api_key`。**
+
+单文件收拢的代价是「config 里明文躺着 key」，所以安全不变量换成两条，两条都必须成立：
+
+1. **`config.json` 必须被 `.gitignore` 排除** —— 仓库里只留 `config.example.json`（模板）。
+   本仓库会推到公开 Gitee，这条一旦破，密钥就直接进公开历史了。
+2. **接口/状态只回掩码** —— 界面回显永远是 `sk-1••••••••ghij`，`/api/state` 里不出现明文。
 
 ```json
 { "llm": { "api_key": "sk-xxxxxxxx" } }
 ```
 
-`config.json` 只用 `llm.api_key_file: "secrets.local.json"` 指向它（相对路径按脚本目录解析）。
-`.gitignore` 已排除该文件与 `state/` 目录，`git status` 里不会出现它们。
+为什么不再拆成两个文件：拆开之后「这把 key 到底在 config 还是 secrets」会变成每次都要想一遍
+的索引问题，而 `resolve_api_key` 又同时认两处，谁覆盖谁全靠读代码。收拢后只有一个答案。
 
-这个文件定位是**所有敏感信息的统一存放处**：以后要接视觉模型（图片识别 / URL 读取），
-对应的 key 也写进同一个文件（例如 `vision.api_key`），不要散落到别处。
-结构照抄可入库的 `secrets.example.json`。
+升级路径（不用手动做任何事）：
+
+- 老版本留在 `secrets.local.json` 里的 key **仍然会被读到** ——
+  `llm.api_key_file`（默认就指向 `secrets.local.json`）作为**只读后备**保留。
+- 第一次在界面里填 key 并保存，key 就落进 `config.json`；`secrets.local.json` 从此不再被写。
+- 确认 `config.json` 里已经有 key 之后，那个旧文件留着或删掉都行。
+
+`secrets.example.json` 也留着（历史模板 + 后备文件的结构说明），可以入库；里面没有任何真值。
+
+`state/` 目录、`config.json`、`app-settings.json` 里的运行期痕迹同样已被 ignore，
+`git status` 里不会出现它们。
 
 ## 会话身份：怎么拿到 QQ 号（2026-09-11 实测）
 
@@ -1429,7 +1442,7 @@ python -X utf8 archive/cdp_probe.py --type "测试"   # 3) 实测写入（绝不
 | **文本能力移植**（2026-09-11 第二轮） | ✅ 防抖聚合 + 连续对话 + 上下文持久化，全部离线冒烟通过 |
 | **基础等待两档自适应** | ✅ 连续 3 轮单条 → 5s 降 2s；出现连发 → 回 5s 并重新计数（端到端已验） |
 | **离线测试** | ✅ `test_text_port.py` **57/57 通过**（不碰 QQ、不联网、不发送） |
-| **敏感信息落位** | ✅ `secrets.local.json` 取到插件同款 key（35 位）；`.gitignore` 已排除，`git status` 不出现 |
+| **敏感信息落位** | ✅ `secrets.local.json` 取到插件同款 key（35 位）；`.gitignore` 已排除，`git status` 不出现 —— *当时的落点；2026-09-28 起密钥已收拢进 `config.json`（同样 ignore），该文件降级为只读后备* |
 | **未读徽标可读** | ✅ 会话列表项能读到 `3条未读` / `99+`，并解析出数字（发现链路的输入） |
 | **扫列表开销** | ✅ 7 个会话中位数 **84ms**（min 76 / max 90）；2s 间隔下约 4% 时间占用 |
 | **列表虚拟化上限** | ⚠️ 7 项 × 96px = 672px，视口 821px，`ScrollPattern` 不支持 → 折叠以下的会话**不在 UIA 树里** |

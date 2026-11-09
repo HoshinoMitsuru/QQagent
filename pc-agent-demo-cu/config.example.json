@@ -171,5 +171,16 @@
     "qq_number": "",
     "timeout_seconds": 90.0,
     "channel": "r4"
+  },
+  "_mcp说明": "MCP 多客户端凭据与审计（2026-10-21），只对 qq-mcp.py 生效，不影响其它入口。clients 为空时不校验（旧 mcp.json 照常能跑），但 initialize 会回报 auth=open；一旦 clients 非空，每次 tools/call 都严格校验并写审计。凭据用 python qq-mcp.py --gen-token <名字> 生成——明文只在那一刻打印，盘上只存 sha256；撤销 = enabled 改 false 或删条目，下一次调用即生效，不用重启客户端。allow 四种写法结果不同：键不写=全部允许；[]=全部禁止（fail-closed）；[\"*\"]=全部允许；列表=白名单。audit.text_preview_chars：>0 记前 N 字，0 只记长度不记位置，负数记全文。",
+  "mcp": {
+    "require_token": false,
+    "audit": {
+      "enabled": true,
+      "path": "",
+      "text_preview_chars": 40,
+      "max_bytes": 4194304
+    },
+    "clients": []
   }
 }

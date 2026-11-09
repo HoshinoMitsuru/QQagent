@@ -35,17 +35,50 @@ exe 的**数据目录**按 `QQ_AGENT_HOME` 环境变量 → exe 所在目录 逐
     "qq-cu": {
       "command": "C:\\...\\python.exe",
       "args": ["D:\\Psyche\\Sealdice-AIChat\\pc-agent-demo-cu\\qq-mcp.py"],
-      "env": { "QQ_AGENT_HOME": "D:\\Psyche\\Sealdice-AIChat\\pc-agent-demo-cu" }
+      "env": {
+        "QQ_AGENT_HOME": "D:\\Psyche\\Sealdice-AIChat\\pc-agent-demo-cu",
+        "QQ_MCP_CLIENT": "workbuddy",
+        "QQ_MCP_TOKEN": "<用 --gen-token 生成，只显示一次>"
+      }
     }
   }
 }
 ```
 
+### 多客户端凭据（2026-10-21 加固）
+
+一个 server 会被多个 agent 同时接（WorkBuddy / Codex / Claude Code…）。
+共用一个无鉴权进程，等于「任何一个 agent 都能以你的身份发 QQ 消息」。所以：
+
+```bash
+python qq-mcp.py --gen-token workbuddy --allow qq_health,qq_read_recent
+python qq-mcp.py --gen-token codex --force     # 轮换：旧凭据随即失效
+python qq-mcp.py --selftest                    # 离线自检（24 项，不碰 QQ）
+```
+
+`--gen-token` 会把凭据写进 `config.json` 的 `mcp.clients`，**明文只打印这一次**，
+盘上只存 sha256；同时输出可直接粘贴的 env 片段。
+
+| 情形 | 行为 |
+|---|---|
+| `clients` 为空 | 不校验（旧配置照常能跑），但 `initialize` 回报 `auth=open`，不静默 |
+| `clients` 非空 | 每次 `tools/call` 严格校验 |
+| `allow` 键不写 | 全部允许 |
+| `allow` 为空列表 `[]` | **全部禁止**（fail-closed） |
+| `allow` 为 `["*"]` | 全部允许 |
+| 撤销 | `enabled` 改 false 或删条目，**下一次调用即生效**，不用重启客户端 |
+
+审计：每次 `tools/call` 一行 JSONL 到 `logs/mcp-audit.jsonl`（已被 `.gitignore` 覆盖），
+含 `client / tool / ok / code / ms / token_fp`，参数里的 `text`、`task` 默认只留前 40 字 + 长度
+（`mcp.audit.text_preview_chars`：`0` 不记位置、负数记全文）。
+审计写失败只落 stderr，**绝不影响调用本身**。
+
 - 8 个工具：`qq_health / qq_list_sessions / qq_open_chat / qq_read_recent /
   qq_screenshot / qq_send_text / qq_run_task / qq_ask_server`
 - qq-cu 的 JSON 信封**原样透传**（含错误码 E-QQ-*/E-CU-*），失败映射 MCP `isError`
 - 壳自身错误码：E-MCP-001 子进程超时（`QQ_MCP_TIMEOUT_<工具大写名>` 可调）/
-  E-MCP-002 拉起失败 / E-MCP-003 stdout 无信封
+  E-MCP-002 拉起失败 / E-MCP-003 stdout 无信封 /
+  **E-MCP-004 凭据不通过** / **E-MCP-005 要求凭据但一个都没配**
 - 想让壳转调 exe：设环境变量 `QQ_CU_EXE` 指向 qq-cu.exe
 - 自检：`python test_mcp.py`（34 项，不碰 QQ）
 

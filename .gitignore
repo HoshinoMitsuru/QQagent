@@ -23,6 +23,10 @@ pc-agent-demo*/secrets.local.json
 # 配置文件只提供 example 模板（config.json 是本机个性化文件，可能被填入真实
 # Key——2026-09-25 本人拍板：与 secrets 同策略，仓库里只留 config.example.json）
 pc-agent-demo*/config.json
+# 2026-10-21：qq-mcp.py --gen-token 写盘前会把原文件备份成 config.json.bak，
+# 那份带着原有的 llm.api_key，同样绝不能入库。
+# 只匹配 config.json.*，所以不会误伤 config.example.json（后者不含这段前缀）。
+pc-agent-demo*/config.json.*
 
 # PC 端运行状态：按会话持久化的上下文
 pc-agent-demo*/state/

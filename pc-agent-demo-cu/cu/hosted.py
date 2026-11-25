@@ -173,8 +173,13 @@ class HostedExecutor(Executor):
                              "window": out.get("window", {})})
 
     def current_chat_title(self) -> str:
-        """当前会话标题。宿主回执的顶层 title 是 qw.title_now() 扫聊天页
-        标题控件得到的（不是窗口标题）——每次 _run 都会带回，这里派一次
-        仅附着的轻探针（不开会话不发消息）取它。"""
-        out = self._run(uia=False)
-        return (out.get("title") or "").strip()
+        """当前会话标题。标题来自 hostagent 的 `cu.title`（qw.title_now()
+        扫聊天页标题控件，不是窗口标题）。
+
+        注意：`cu.title` 只在执行 CU 动作时才会被填 —— 不带动作的探针
+        （`_run(uia=False)`）根本不走 `_cu_actions()`，拿回来是空串。
+        所以这里带一个只读的 `list_sessions`：它是纯读、不点不写，
+        顺带让宿主附着并回传标题。"""
+        out = self._run(list_sessions=True)
+        cu = out.get("cu") or {}
+        return (cu.get("title") or "").strip()

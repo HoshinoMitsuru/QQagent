@@ -363,6 +363,8 @@ ML_LIST_TOKEN = "ml-list"
 EDITOR_TOKEN = "ExEditor-qq-msg-editor"
 #: 会话列表里的单个条目
 SESSION_ITEM_TOKEN = "recent-contact-item"
+#: 聊天页顶部的会话标题（open_chat 用它核对「打开的到底是不是要的那个」）
+CHAT_TITLE_TOKEN = "chat-header__contact-name"
 
 
 def _find_all_by(hwnd: int, *, cls_has: str, limit: int = 200) -> list:
@@ -454,10 +456,17 @@ def open_chat(hwnd: int, *, want: str = "", index: int = 0,
     out: dict = {"ok": False, "already_open": False, "clicked": False,
                  "target": "", "index": int(index), "patterns": {}, "error": ""}
     try:
+        title_ctrl = _find_by(hwnd, cls_has=CHAT_TITLE_TOKEN)
+        cur_title = _ctrl_text(title_ctrl).strip() if title_ctrl is not None else ""
         if _find_by(hwnd, cls_has=ML_LIST_TOKEN) is not None:
-            out["ok"] = True
-            out["already_open"] = True
-            return out
+            # 「有会话打开」≠「要的那个会话已打开」。只凭 ml-list 存在就短路，
+            # 换会话会被静默吞掉：请求 A 实际仍停在 B，却回 ok/already_open=true
+            # （2026-11-25 实测：连开三个不同群全部回 already_open）。
+            if not want or want in cur_title:
+                out["ok"] = True
+                out["already_open"] = True
+                out["target"] = cur_title
+                return out
 
         items = _find_all_by(hwnd, cls_has=SESSION_ITEM_TOKEN)
         if not items:
@@ -497,6 +506,22 @@ def open_chat(hwnd: int, *, want: str = "", index: int = 0,
         else:
             out["error"] = ("E-UIA-003 会话条目既不支持 Invoke 也不支持 "
                             "LegacyIAccessible，两条点击路径都断了")
+            return out
+        # Invoke 返回 ≠ UI 已切换。等到标题真的变成目标再报成功，
+        # 否则「点了但没切过去」会被上层当成打开成功（假通过）。
+        if want:
+            cur = ""
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                c = _find_by(hwnd, cls_has=CHAT_TITLE_TOKEN)
+                cur = _ctrl_text(c).strip() if c is not None else ""
+                if want in cur:
+                    out["target"] = cur
+                    out["ok"] = True
+                    return out
+                time.sleep(0.2)
+            out["error"] = (f"E-QQ-008 点击后 3s 内标题没变成目标"
+                            f"（当前='{cur}'，期望含 '{want}'）")
             return out
         out["ok"] = True
         return out

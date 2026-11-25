@@ -124,11 +124,12 @@ class HostedExecutor(Executor):
                 dir_src=m.get("dir_src", "")))
         return msgs
 
-    def send_text(self, text: str, *, armed: bool | None = None) -> SendReceipt:
+    def send_text(self, text: str, *, armed: bool | None = None,
+                  resume: bool = False) -> SendReceipt:
         if not text:
             raise ExecutorError("E-CU-001", "send_text 拒绝空文本",
                                 {"原因": "空文本会让「发送成功」的读回验证失去意义"})
-        out = self._run(send_text=text)
+        out = self._run(send_text=text, send_resume=resume)
         cu = self._cu(out)
         send = cu.get("send") or {}
         if not send.get("ok"):

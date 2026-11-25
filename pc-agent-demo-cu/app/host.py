@@ -433,7 +433,7 @@ def grab(png_path: str = "", desktop_name: str = "", *, wait: float = 0.0,
          dry_run: bool = False, state: bool = False, open_chat: bool = False,
          chat: str = "", chat_index: int = 0, timeout: float = 45.0,
          list_sessions: bool = False, read_messages: int = 0,
-         send_text: str = "") -> dict:
+         send_text: str = "", send_resume: bool = False) -> dict:
     """
     派一个宿主进程进隐藏桌面，把那边的窗口画面抓回来。
 
@@ -500,6 +500,8 @@ def grab(png_path: str = "", desktop_name: str = "", *, wait: float = 0.0,
     if send_text:
         # `=` 形式：消息文本里可能有空格/以 - 开头的位置（理由同上 --chat）
         args.append(f"--send-text={send_text}")
+        if send_resume:
+            args.append("--send-resume")
 
     # 先删掉上一次的结果：否则子进程还没写完，我们就读到了旧位置，
     # 表现成「抓图成功」但图是上一次的 —— 这种假成功最难查。

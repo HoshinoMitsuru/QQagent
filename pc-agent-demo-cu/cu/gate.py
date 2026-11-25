@@ -176,9 +176,10 @@ class GatedExecutor(Executor):
         self._check_read("read_recent")
         return self._inner.read_recent(limit)
 
-    def send_text(self, text: str, *, armed: bool | None = None):
+    def send_text(self, text: str, *, armed: bool | None = None,
+                  resume: bool = False):
         self._check_send()
-        return self._inner.send_text(text, armed=armed)
+        return self._inner.send_text(text, armed=armed, resume=resume)
 
     def screenshot(self, path: str = ""):
         self._check_read("screenshot")

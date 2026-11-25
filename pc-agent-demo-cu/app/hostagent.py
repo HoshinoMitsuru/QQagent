@@ -740,7 +740,7 @@ def _cu_actions(a: argparse.Namespace) -> dict:
 
     if a.send_text:
         try:
-            ok = qw.send_text(a.send_text)
+            ok = qw.send_text(a.send_text, resume=a.send_resume)
         except Exception as exc:
             ok = False
             out["error"] = f"发送异常 {type(exc).__name__}: {exc}"
@@ -779,6 +779,8 @@ def main() -> int:
                     help="CU：读当前打开会话的最近 N 条消息")
     ap.add_argument("--send-text", dest="send_text", default="",
                     help="CU：往当前打开会话发送这条文本（仅 hosted 小号面）")
+    ap.add_argument("--send-resume", dest="send_resume", action="store_true",
+                    help="CU：输入框里若仍是这句话就跳过重新写入，直接重试发送")
     a = ap.parse_args()
 
     # `at` 必须由子进程自己打：父进程读到的可能是**上一次**留下的结果文件，

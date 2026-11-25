@@ -34,6 +34,7 @@ import time
 
 from cu.base import (ChatMessage, Executor, ExecutorError, Health,
                      SendReceipt, SessionInfo, Shot)
+from cu.uilock import ui_lock
 
 #: hostagent 错误串前缀 → 精确错误码。只做**能确定的**映射（承 EC.wrap 纪律），
 #: 前缀本身是 host.grab / hostagent 写进 error 字段的固定文案。
@@ -102,7 +103,9 @@ class HostedExecutor(Executor):
                                 "open_chat 需要 name（子串匹配）或 index（>=0）之一",
                                 {"name": name, "index": index})
         # hostagent 语义：index 0 = 第一条；-1（未指定）归到 0
-        out = self._run(open_chat=True, chat=name, chat_index=max(index, 0))
+        # 切会话会改动共享窗口，必须与其他进程的写操作互斥（见 cu/uilock.py）
+        with ui_lock("open_chat"):
+            out = self._run(open_chat=True, chat=name, chat_index=max(index, 0))
         oc = out.get("open_chat") or {}
         if not oc.get("ok"):
             raise ExecutorError(_map_host_error(oc.get("error") or "开图失败"),
@@ -131,7 +134,10 @@ class HostedExecutor(Executor):
         if not text:
             raise ExecutorError("E-CU-001", "send_text 拒绝空文本",
                                 {"原因": "空文本会让「发送成功」的读回验证失去意义"})
-        out = self._run(send_text=text, send_resume=resume)
+        # 打字 + 点发送是整套「有状态」动作：中途被别的进程切会话就会发错对象，
+        # 所以整段都必须在同一把跨进程锁里完成（见 cu/uilock.py）
+        with ui_lock("send_text"):
+            out = self._run(send_text=text, send_resume=resume)
         cu = self._cu(out)
         send = cu.get("send") or {}
         if not send.get("ok"):

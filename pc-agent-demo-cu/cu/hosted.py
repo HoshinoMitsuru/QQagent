@@ -30,6 +30,8 @@ hosted 面上高频多步执行，应把整个 Brain 循环搬进宿主进程（
 
 from __future__ import annotations
 
+import time
+
 from cu.base import (ChatMessage, Executor, ExecutorError, Health,
                      SendReceipt, SessionInfo, Shot)
 
@@ -173,6 +175,11 @@ class HostedExecutor(Executor):
                              "desktop": out.get("desktop", ""),
                              "window": out.get("window", {})})
 
+    #: 标题探测的等待曲线（秒）。切会话后界面要重渲染，立刻读经常拿到空串 ——
+    #: 那会被上层当成「当前会话未知」按 E-CU-004 拦下，整轮消息白读。
+    #: 每次探测都要起一个宿主子进程（开销 ~1s），所以档位不能多。
+    TITLE_WAITS = (0.0, 0.5, 1.5)
+
     def current_chat_title(self) -> str:
         """当前会话标题。标题来自 hostagent 的 `cu.title`（qw.title_now()
         扫聊天页标题控件，不是窗口标题）。
@@ -180,7 +187,16 @@ class HostedExecutor(Executor):
         注意：`cu.title` 只在执行 CU 动作时才会被填 —— 不带动作的探针
         （`_run(uia=False)`）根本不走 `_cu_actions()`，拿回来是空串。
         所以这里带一个只读的 `list_sessions`：它是纯读、不点不写，
-        顺带让宿主附着并回传标题。"""
-        out = self._run(list_sessions=True)
-        cu = out.get("cu") or {}
-        return (cu.get("title") or "").strip()
+        顺带让宿主附着并回传标题。
+
+        空标题按 `TITLE_WAITS` 重试若干次：探测与切会话/重渲染的竞态不该
+        变成「漏读一轮消息」。全失败才返回空串，交给上层报错。"""
+        for wait in self.TITLE_WAITS:
+            if wait:
+                time.sleep(wait)
+            out = self._run(list_sessions=True)
+            cu = out.get("cu") or {}
+            title = (cu.get("title") or "").strip()
+            if title:
+                return title
+        return ""

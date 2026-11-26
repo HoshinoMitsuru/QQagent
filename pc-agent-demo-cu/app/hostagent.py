@@ -915,6 +915,12 @@ def do_login(hwnd: int, *, dry_run: bool = False,
         return out
 
 
+def _title_ok(want: str, cur: str) -> bool:
+    """目标与当前会话标题互为子串即命中（聚合会话标题带成员数/后缀）。"""
+    w, c = (want or "").strip(), (cur or "").strip()
+    return bool(w and c and (w in c or c in w))
+
+
 def _cu_actions(a: argparse.Namespace) -> dict:
     """
     CU 执行面的读写动作（--list-sessions / --read-messages / --send-text）。
@@ -957,21 +963,36 @@ def _cu_actions(a: argparse.Namespace) -> dict:
 
     if a.read_messages > 0:
         try:
-            # asdict(Message) 里含 key/rect（rect 是 tuple，json 会转 list）；
-            # 上层只取它认识的字段，多出来的键无害
-            out["messages"] = [asdict(m) for m in qw.read_messages(a.read_messages)]
+            t_before = qw.title_now()
+            out["read_titles"] = [t_before]
+            if a.expect_title and not _title_ok(a.expect_title, t_before):
+                # 读前：当前会话不是目标，直接作废，不读、不返回任何消息
+                out["read_stable"] = False
+                out["error"] = f"读取前会话不是目标（当前「{t_before}」）"
+            else:
+                out["messages"] = [asdict(m) for m in qw.read_messages(a.read_messages)]
+                t_after = qw.title_now()
+                out["read_titles"].append(t_after)
+                out["read_stable"] = (t_after == t_before) and (
+                    not a.expect_title or _title_ok(a.expect_title, t_after))
+                if not out["read_stable"]:
+                    out["messages"] = []      # 中途被切：读数一律丢弃
+                    out["error"] = f"读取期间标题变化（{t_before} → {t_after}）"
         except Exception as exc:
             out["messages"] = []
+            out["read_stable"] = False
             out["error"] = f"读消息失败 {type(exc).__name__}: {exc}"
 
     if a.send_text:
         try:
-            ok = qw.send_text(a.send_text, resume=a.send_resume)
+            ok = qw.send_text(a.send_text, resume=a.send_resume,
+                              expect_title=a.expect_title)
         except Exception as exc:
             ok = False
             out["error"] = f"发送异常 {type(exc).__name__}: {exc}"
         out["send"] = {"ok": ok, "route": qw.last_write_plan,
-                       "title": qw.title_now()}
+                       "title": qw.title_now(),
+                       "code": getattr(qw, "last_send_code", "")}
         if not ok and not out["error"]:
             out["error"] = "发送未成功（精确根因看子进程日志里的错误码）"
     return out
@@ -981,6 +1002,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="结果 JSON 写到这里")
     ap.add_argument("--png", default="", help="画面落盘路径")
+    ap.add_argument("--shot-rect", dest="shot_rect", default="",
+                    help="配合 --png：只裁这块屏幕物理矩形（x0,y0,x1,y1），"
+                         "用于取某条消息里的图片/表情")
     ap.add_argument("--uia", action="store_true", help="顺便读一下界面")
     ap.add_argument("--tree", default="", help="把整棵 UIA 树 dump 到这个文件")
     ap.add_argument("--state", action="store_true",
@@ -1007,6 +1031,9 @@ def main() -> int:
                     help="CU：往当前打开会话发送这条文本（仅 hosted 小号面）")
     ap.add_argument("--send-resume", dest="send_resume", action="store_true",
                     help="CU：输入框里若仍是这句话就跳过重新写入，直接重试发送")
+    ap.add_argument("--expect-title", dest="expect_title", default="",
+                    help="CU 发送：写入前要求当前会话标题持续命中它；不命中就中止，"
+                         "避免点开后被别的消费者切走、把位置发到上一个会话")
     ap.add_argument("--probe-search", dest="probe_search", default="",
                     help="诊断：把顶栏搜索框写成这个串并 dump 结果树（不点结果）")
     ap.add_argument("--search-open", dest="search_open", default="",
@@ -1061,8 +1088,33 @@ def main() -> int:
                     "多半是这个窗口已经没有可渲染的位置（渲染进程退出/窗口正在销毁），"
                     "不是坐标算错了。")
             if cap.get("ok"):
-                saved = winmsg.grab_any(main["hwnd"], a.png)
-                res["saved"] = saved
+                if a.shot_rect:
+                    # 按元素矩形裁：整窗抓一次 + 裁剪（坐标与 UIA 同为物理像素）
+                    try:
+                        rc = [int(v) for v in a.shot_rect.split(",")]
+                        if len(rc) != 4:
+                            raise ValueError("需要 4 个数 x0,y0,x1,y1")
+                    except Exception as exc:      # noqa: BLE001
+                        res["saved"] = {"ok": False,
+                                        "error": f"--shot-rect 非法：{exc}"}
+                    else:
+                        cr = winmsg.crop_buf(cap, main["rect"], rc)
+                        res["crop"] = {k: v for k, v in cr.items() if k != "buf"}
+                        if not cr.get("ok"):
+                            res["saved"] = {"ok": False, "error": cr.get("error")}
+                        else:
+                            import hashlib
+                            cr["fingerprint"] = hashlib.sha1(cr["buf"]).hexdigest()
+                            saved = winmsg.save_png(cr, a.png)
+                            if not saved.get("ok"):
+                                saved = winmsg.save_bmp(
+                                    cr, os.path.splitext(a.png)[0] + ".bmp")
+                            saved.update({"w": cr["w"], "h": cr["h"],
+                                          "fingerprint": cr["fingerprint"]})
+                            res["saved"] = saved
+                else:
+                    saved = winmsg.grab_any(main["hwnd"], a.png)
+                    res["saved"] = saved
             else:
                 res["saved"] = {"ok": False, "error": cap.get("error") or "抓图失败"}
 

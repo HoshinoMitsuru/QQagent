@@ -117,32 +117,45 @@ class HostedExecutor(Executor):
                 "already_open": bool(oc.get("already_open")),
                 "clicked": oc.get("clicked", "")}
 
-    def read_recent(self, limit: int = 12) -> list[ChatMessage]:
-        out = self._run(read_messages=int(limit))
+    def read_recent(self, limit: int = 12,
+                    expect_title: str = "") -> list[ChatMessage]:
+        out = self._run(read_messages=int(limit), expect_title=expect_title)
         cu = self._cu(out)
+        if cu.get("read_stable") is False:
+            # 宿主进程内读前/读后各核了一次标题，不一致说明中途被切走
+            raise ExecutorError(
+                "E-QQ-010", "读取期间当前会话被切换，本次结果作废",
+                {"标题采样": cu.get("read_titles") or [],
+                 "目标": expect_title})
         msgs = []
         for m in cu.get("messages") or []:
             msgs.append(ChatMessage(
                 sender=m.get("sender", ""), content=m.get("content", ""),
                 direction=m.get("direction", "unknown"),
                 kind=m.get("kind", "text"), ts=m.get("ts", ""),
-                dir_src=m.get("dir_src", "")))
+                dir_src=m.get("dir_src", ""),
+                images=m.get("images") or []))
         return msgs
 
     def send_text(self, text: str, *, armed: bool | None = None,
-                  resume: bool = False) -> SendReceipt:
+                  resume: bool = False, expect_title: str = "") -> SendReceipt:
         if not text:
             raise ExecutorError("E-CU-001", "send_text 拒绝空文本",
                                 {"原因": "空文本会让「发送成功」的读回验证失去意义"})
         # 打字 + 点发送是整套「有状态」动作：中途被别的进程切会话就会发错对象，
-        # 所以整段都必须在同一把跨进程锁里完成（见 cu/uilock.py）
+        # 所以整段都必须在同一把跨进程锁里完成（见 cu/uilock.py）。
+        # expect_title：把调用方刚核过的标题带进去，宿主在**真正写入前**再核一次，
+        # 并要求标题连续命中（见 agent.QQWindow.wait_title_stable）。
         with ui_lock("send_text"):
-            out = self._run(send_text=text, send_resume=resume)
+            out = self._run(send_text=text, send_resume=resume,
+                            expect_title=expect_title)
         cu = self._cu(out)
         send = cu.get("send") or {}
         if not send.get("ok"):
             raise ExecutorError("E-CU-001", "宿主侧发送未成功（根因看 hostagent 日志）",
-                                {"route": send.get("route", "")})
+                                {"route": send.get("route", ""),
+                                 "code": send.get("code", ""),
+                                 "标题": send.get("title", "")})
         return SendReceipt(ok=True, route=send.get("route", ""),
                            chat_title=send.get("title", ""))
 
@@ -154,6 +167,21 @@ class HostedExecutor(Executor):
                         or "抓图失败")
         return Shot(ok=True, path=saved.get("file") or saved.get("path")
                     or out.get("png", ""))
+
+    def shot_region(self, rect, path: str = "", expect_title: str = "") -> dict:
+        """按屏幕物理矩形裁一块窗口画面（PrintWindow 整窗 + 裁剪）。"""
+        x0, y0, x1, y1 = [int(v) for v in rect]
+        out = self._run(png_path=path or None,
+                        shot_rect=f"{x0},{y0},{x1},{y1}",
+                        expect_title=expect_title)
+        saved = out.get("saved") or {}
+        if not saved.get("ok"):
+            return {"ok": False, "path": "",
+                    "error": saved.get("error") or out.get("error") or "裁图失败"}
+        return {"ok": True, "path": saved.get("path") or saved.get("file") or path,
+                "w": saved.get("w"), "h": saved.get("h"),
+                "fingerprint": saved.get("fingerprint", ""),
+                "error": ""}
 
     def health(self) -> Health:
         out = self._run(state=True, uia=True)

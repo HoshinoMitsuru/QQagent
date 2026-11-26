@@ -92,11 +92,15 @@ class ChatMessage:
     kind: str = "text"      # "text" | "nontext"（图片/语音/文件等）
     ts: str = ""            # QQ 只在间隔大时显示时间，可能为空
     dir_src: str = ""       # 方向判据来源（class/nick/position/...）
+    # 非头像图片/表情元素（气泡里的），供 media_policy 判定：
+    # [{rect:[l,t,r,b], w, h, animated, name}]
+    images: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"sender": self.sender, "content": self.content,
                 "direction": self.direction, "kind": self.kind,
-                "ts": self.ts, "dir_src": self.dir_src}
+                "ts": self.ts, "dir_src": self.dir_src,
+                "images": self.images}
 
 
 @dataclass
@@ -160,11 +164,12 @@ class Executor(ABC):
         实测踩坑：把 0 当「未指定」会挡掉列表第一个会话（恰是常测的群）。"""
 
     @abstractmethod
-    def read_recent(self, limit: int = 12) -> list[ChatMessage]:
+    def read_recent(self, limit: int = 12, expect_title: str = "") -> list[ChatMessage]:
         """读**当前打开的会话**最近 limit 条消息（含自己发的，direction 区分）。"""
 
     @abstractmethod
-    def send_text(self, text: str, *, armed: bool | None = None) -> SendReceipt:
+    def send_text(self, text: str, *, armed: bool | None = None,
+                  expect_title: str = "") -> SendReceipt:
         """往当前打开的会话发一条文本（内含读回验证）。
 
         armed 语义：None = 按 require_confirmation 的默认走；
@@ -174,6 +179,15 @@ class Executor(ABC):
     @abstractmethod
     def screenshot(self, path: str = "") -> Shot:
         """抓当前 QQ 窗口画面落盘。path 留空则落到数据目录下自动命名。"""
+
+    def shot_region(self, rect, path: str = "", expect_title: str = "") -> dict:
+        """按屏幕物理矩形（[l,t,r,b]）从窗口画面裁一块。
+
+        不是六原语之一：只有需要精确裁某条消息里的图片/表情时才用。
+        默认不支持（attach 面没实现），hosted 面给出实现。
+        返回 {ok, path, w, h, error}。
+        """
+        raise NotImplementedError("该执行面不支持按区域截图")
 
     @abstractmethod
     def health(self) -> Health:

@@ -38,7 +38,7 @@ import re
 import sys
 import time
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -824,6 +824,9 @@ class Message:
     rect: tuple = (0, 0, 0, 0)
     kind: str = "text"   # "text" | "nontext"（图片/语音/文件等）
     ts: str = ""         # QQ 只在时间间隔较大时显示，可能为空
+    # 非头像的 ImageControl（气泡里的图片/表情），供 media_policy 判定用。
+    # 每项：{rect, w, h, animated, name}
+    images: list = field(default_factory=list)
     # 方向是**怎么**判出来的：class | nick | position | last_only | default | ocr
     #
     # 为什么必须记下来：光看 `direction == "me"` 分不清两件完全不同的事 ——
@@ -2675,6 +2678,36 @@ class QQWindow:
             for i, ln in enumerate(tail)
         ]
 
+    #: 动图/表情包的 class 线索（QQ 各版本命名不一，命中即算动态；命中不了按静态图）
+    ANIMATED_HINTS = ("gif", "animation", "animated", "mface", "marketface",
+                      "emoticon-package", "sticker")
+
+    def _collect_images(self, item, maxdepth: int = 8) -> list:
+        """收集一条消息里**非头像**的 ImageControl（气泡里的图片/表情）。
+
+        跳过 avatar-span 下的图片：那是头像，不是消息位置。零尺寸节点也跳过
+        （Chromium 会把换出去的界面留在 DOM 里）。
+        """
+        out: list = []
+        stack = [(item, 0, False)]
+        while stack:
+            c, d, in_avatar = stack.pop()
+            cls = _cls(c)
+            av = in_avatar or ("avatar-span" in cls)
+            if not av and _ctype(c) == "ImageControl":
+                r = _rect(c)
+                w, h = r[2] - r[0], r[3] - r[1]
+                if w > 0 and h > 0:
+                    low = (cls + " " + _name(c)).lower()
+                    out.append({"rect": list(r), "w": w, "h": h,
+                                "animated": any(k in low for k in self.ANIMATED_HINTS),
+                                "name": _name(c)[:60]})
+            if d >= maxdepth:
+                continue
+            for ch in _kids(c):
+                stack.append((ch, d + 1, av))
+        return out
+
     def _parse_item(self, item, idx: int, total: int, center_x: float,
                     self_nick: str, mode: str) -> Message:
         msg_id = _aid(item)
@@ -2740,6 +2773,7 @@ class QQWindow:
         return Message(
             sender=sender, content=content, direction=direction,
             key=key, rect=_rect(item), kind=kind, ts=ts, dir_src=dir_src,
+            images=self._collect_images(item),
         )
 
     # ---------------------------------------------------- 新消息切分
@@ -3167,7 +3201,40 @@ class QQWindow:
         return False
 
     # ---------------------------------------------------- 发送
-    def send_text(self, text: str, guard=None, resume: bool = False) -> bool:
+    @staticmethod
+    def _title_ok(want: str, cur: str) -> bool:
+        """目标与当前标题互为子串即命中（聚合会话的标题带成员数/后缀）。"""
+        w, c = (want or "").strip(), (cur or "").strip()
+        return bool(w and c and (w in c or c in w))
+
+    def wait_title_stable(self, expect: str = "", timeout: float = 4.0,
+                          samples: int = 3, interval: float = 0.3) -> tuple:
+        """等「当前会话标题」稳定成 expect。
+
+        可验证的等待条件：连续 `samples` 次采样（每次间隔 `interval` 秒）标题都
+        命中 expect；达不到就判失败。返回 (最后标题, 是否稳定, 采样序列)。
+
+        为什么要等：点开会话与写入之间，别的消费者（收信 watcher）可能又切走。
+        只查一次标题挡不住这个时序竞态，必须要求它「持续是目标」。
+        """
+        seen: list[str] = []
+        last, hit = "", 0
+        deadline = time.time() + max(timeout, interval * samples)
+        while time.time() < deadline:
+            cur = (self.title_now() or "").strip()
+            seen.append(cur)
+            if self._title_ok(expect, cur):
+                hit += 1
+                if hit >= samples:
+                    return cur, True, seen
+            else:
+                hit = 0
+            last = cur
+            time.sleep(interval)
+        return last, False, seen
+
+    def send_text(self, text: str, guard=None, resume: bool = False,
+                  expect_title: str = "") -> bool:
         """
         写 + 发。`guard` 是**发出去之前的最后一道闸**（可调用对象，返回 bool）。
 
@@ -3193,6 +3260,21 @@ class QQWindow:
         并报一条 `E-SEND-014` —— 这种情况本身值得知道。
         """
         want = text.strip()
+        self.last_send_code = ""
+        # ---- 写入前：标题必须持续命中目标（挡「点开后后被别人切走」的时序竞态）----
+        if expect_title:
+            cur, stable, seen = self.wait_title_stable(expect_title)
+            if not stable:
+                self.last_send_code = "E-SEND-015"
+                report("E-SEND-015", "写入前会话标题未稳定在目标上，已中止（避免发错会话）",
+                       ctx={"目标": expect_title,
+                            "采样": "→".join((x or "(空)") for x in seen[-5:])})
+                return False
+            if not self._title_ok(expect_title, self.title_now()):
+                self.last_send_code = "E-SEND-015"
+                report("E-SEND-015", "写入前一刻会话已被切走，已中止",
+                       ctx={"目标": expect_title, "当前": self.title_now()})
+                return False
         if resume:
             if self.editor_contains(text):
                 log("RESUME", f"输入框里仍是上一轮那句话（{len(want)} 字）"
@@ -3202,6 +3284,11 @@ class QQWindow:
                 report("E-SEND-014", "上一轮留下的草稿已不在输入框里，改为重新写入",
                        ctx={"期望": clip(want, 40), "实际": clip(self.editor_text(), 40) or "(空)"})
 
+        if not resume and expect_title and not self._title_ok(expect_title, self.title_now()):
+            self.last_send_code = "E-SEND-015"
+            report("E-SEND-015", "真正写入前会话已被切走，已中止",
+                   ctx={"目标": expect_title, "当前": self.title_now()})
+            return False
         if not resume and not self.type_text(text):
             return False
 
@@ -3231,6 +3318,12 @@ class QQWindow:
                         f"{len(want)} → {len(got)}）→ 照常发送")
 
         # ---- 发送前最后一道闸：此刻会话还是不是原来那个？----
+        if expect_title and not self._title_ok(expect_title, self.title_now()):
+            self.last_send_code = "E-SEND-016"
+            report("E-SEND-016", "点发送前会话已被切走，已中止（避免发错人）",
+                   ctx={"目标": expect_title, "当前": self.title_now()})
+            self._abort_cleanup("发送前标题不符")
+            return False
         if guard is not None:
             try:
                 ok = bool(guard())

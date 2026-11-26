@@ -826,6 +826,30 @@ def capture(hwnd: int) -> dict:
             pass
 
 
+def crop_buf(cap: dict, win_rect: list[int], rect: list[int]) -> dict:
+    """从 `capture()` 的整窗缓冲里按屏幕坐标裁一块（不落盘）。
+
+    坐标必须与 `capture()` 同一套物理像素（进程已 per-monitor DPI aware）。
+    裁到窗口外时明确回失败，而不是拿别处的像素冒充。
+    """
+    if not cap.get("ok"):
+        return {"ok": False, "error": cap.get("error") or "整窗抓图失败"}
+    w, h, buf = int(cap["w"]), int(cap["h"]), cap.get("buf") or b""
+    ox, oy = int(win_rect[0]), int(win_rect[1])
+    x0, y0 = max(0, int(rect[0]) - ox), max(0, int(rect[1]) - oy)
+    x1, y1 = min(w, int(rect[2]) - ox), min(h, int(rect[3]) - oy)
+    if x1 <= x0 or y1 <= y0:
+        return {"ok": False, "clip": [x0, y0, x1, y1],
+                "error": "元素矩形完全落在窗口外（或被窗口边界裁没了）"}
+    cw, ch = x1 - x0, y1 - y0
+    out = bytearray()
+    for y in range(y0, y1):
+        o = (y * w + x0) * 4
+        out += buf[o:o + cw * 4]
+    return {"ok": True, "w": cw, "h": ch, "buf": bytes(out),
+            "clip": [x0, y0, x1, y1], "error": ""}
+
+
 def save_bmp(cap: dict, path: str) -> dict:
     """
     把 `capture()` 的结果写成 BMP 文件。

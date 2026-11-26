@@ -184,7 +184,7 @@ class AttachExecutor(Executor):
                                  "注意": "窗口最小化时 Invoke 会静默失效，先还原窗口"})
         return {"ok": True, "opened": target.display_name}
 
-    def read_recent(self, limit: int = 12) -> list[ChatMessage]:
+    def read_recent(self, limit: int = 12, expect_title: str = "") -> list[ChatMessage]:
         win = self._ensure_attached()
         try:
             msgs = win.read_messages(limit)
@@ -194,7 +194,8 @@ class AttachExecutor(Executor):
                                 {"异常": f"{type(exc).__name__}: {exc}"})
         return [_dataclass_to_chat(m) for m in msgs]
 
-    def send_text(self, text: str, *, armed: bool | None = None) -> SendReceipt:
+    def send_text(self, text: str, *, armed: bool | None = None,
+                  expect_title: str = "") -> SendReceipt:
         # 确认锁先于一切 QQ 交互 —— 这是本执行面存在的意义之一
         if self.require_confirmation and armed is not True:
             raise ExecutorError("E-CU-004",

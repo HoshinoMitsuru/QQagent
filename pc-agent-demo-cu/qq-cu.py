@@ -179,9 +179,44 @@ def cmd_run(a) -> int:
     return _emit(envelope, human, a.as_json)
 
 
+def _send_to(a) -> int:
+    """send --to：先开会话，再把目标名带进宿主做「写入前标题复核」。
+
+    这是修「点开后又被别的消费者切走、位置落到上一个会话」的入口。
+    attach 面需要人工确认，不在这里绕过，直接拒绝。
+    """
+    if a.mode != "hosted":
+        return _emit({"ok": False, "tool": "send_text",
+                      "error": {"code": "E-CU-002",
+                                "detail": "attach 面不支持 --to（发送需要人工确认）",
+                                "ctx": {}}}, None, a.as_json)
+    try:
+        ex = make_executor(a.mode)
+        ex.open_chat(name=a.to)
+        rc = ex.send_text(a.text, expect_title=a.to)
+        env = {"ok": bool(getattr(rc, "ok", False)), "tool": "send_text",
+               "result": {"chat_title": getattr(rc, "chat_title", ""),
+                          "route": getattr(rc, "route", "")}}
+    except Exception as exc:                       # noqa: BLE001
+        env = {"ok": False, "tool": "send_text",
+               "error": {"code": getattr(exc, "code", "E-CU-001"),
+                         "detail": str(exc),
+                         "ctx": getattr(exc, "ctx", {})}}
+    human = None
+    if not a.as_json:
+        if env.get("ok"):
+            human = [f"[ok] send → {env['result']['chat_title']}"]
+        else:
+            err = env.get("error") or {}
+            human = [f"[X] send → {err.get('code')} {err.get('detail')}"]
+    return _emit(env, human, a.as_json)
+
+
 def cmd_tool(a) -> int:
     """六原语的公共壳：构造参数并走 dispatch。"""
     tool = a.tool
+    if tool == "send" and getattr(a, "to", ""):
+        return _send_to(a)
     args: dict = {}
     if tool == "open":
         if not a.name and a.index is None:
@@ -351,6 +386,9 @@ def main() -> int:
                        help="发送文本（attach 面 fail-closed；hosted 全自主）")
     p.add_argument("--mode", choices=("attach", "hosted"), default="hosted")
     p.add_argument("--text", required=True)
+    p.add_argument("--to", default="",
+                   help="先打开这个会话再发，并在写入前反复核对标题（防止发错会话）；"
+                        "仅 hosted 面支持")
     p.set_defaults(tool="send")
 
     p = sub.add_parser("ask", parents=[common],

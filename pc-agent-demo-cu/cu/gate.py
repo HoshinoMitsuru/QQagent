@@ -172,18 +172,24 @@ class GatedExecutor(Executor):
         self._check_open(name, index)
         return self._inner.open_chat(name=name, index=index)
 
-    def read_recent(self, limit: int = 12):
+    def read_recent(self, limit: int = 12, expect_title: str = ""):
         self._check_read("read_recent")
-        return self._inner.read_recent(limit)
+        return self._inner.read_recent(limit, expect_title=expect_title)
 
     def send_text(self, text: str, *, armed: bool | None = None,
-                  resume: bool = False):
+                  resume: bool = False, expect_title: str = ""):
         self._check_send()
-        return self._inner.send_text(text, armed=armed, resume=resume)
+        return self._inner.send_text(text, armed=armed, resume=resume,
+                                     expect_title=expect_title)
 
     def screenshot(self, path: str = ""):
         self._check_read("screenshot")
         return self._inner.screenshot(path)
+
+    def shot_region(self, rect, path: str = "", expect_title: str = ""):
+        """裁图同样只读，走与 screenshot 相同的读闸。"""
+        self._check_read("shot_region")
+        return self._inner.shot_region(rect, path, expect_title=expect_title)
 
     def health(self):
         return self._inner.health()

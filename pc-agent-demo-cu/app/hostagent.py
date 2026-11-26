@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -199,6 +200,8 @@ def _patterns_available(ctrl) -> dict:
         "invoke": "IsInvokePatternAvailableProperty",
         "legacy": "IsLegacyIAccessiblePatternAvailableProperty",
         "toggle": "IsTogglePatternAvailableProperty",
+        "value": "IsValuePatternAvailableProperty",
+        "scroll": "IsScrollPatternAvailableProperty",
     }
     out = {}
     for key, prop in ids.items():
@@ -477,11 +480,21 @@ def open_chat(hwnd: int, *, want: str = "", index: int = 0,
         out["candidates"] = len(items)
 
         chosen = items[0]
+        matched = False
         if want:
             for it in items:
                 if want in _ctrl_text(it):
                     chosen = it
+                    matched = True
                     break
+            if not matched:
+                # 目标不在会话列表当前可见项里（会话多时要翻页）——改走顶栏搜索直达。
+                # 以前这里会退化成「点第一条」，点错的后果比报错严重得多。
+                sr = open_chat_via_search(hwnd, want)
+                sr["candidates"] = len(items)
+                sr["list_visible"] = len(items)
+                sr["fallback_from"] = "recent-contact-list"
+                return sr
         elif index > 0:
             if index >= len(items):
                 out["error"] = (f"E-QQ-008 会话列表只有 {len(items)} 条，"
@@ -524,6 +537,219 @@ def open_chat(hwnd: int, *, want: str = "", index: int = 0,
                             f"（当前='{cur}'，期望含 '{want}'）")
             return out
         out["ok"] = True
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        out["traceback"] = traceback.format_exc()[-600:]
+        return out
+
+
+#: 顶栏搜索框的容器类名（QQNT 9.x 实测：q-search__input 下面挂一个 EditControl，
+#: Name 是占位符"搜索"）
+SEARCH_BOX_TOKEN = "q-search__input"
+
+
+def _search_edit(hwnd: int):
+    """顶栏搜索输入框（EditControl）；找不到返回 None。"""
+    holder = None
+    for c in _find_all_by(hwnd, cls_has=SEARCH_BOX_TOKEN, limit=5):
+        holder = c
+        break
+    if holder is None:
+        return None
+    stack, n = [holder], 0
+    while stack and n < 60:
+        c = stack.pop()
+        n += 1
+        try:
+            # 用 ControlTypeName 字符串判定：uiautomation 的 ControlType 返回 int，
+            # 拿 `auto.ControlType.Edit` 比对在部分版本上不成立（静默不命中，踩过）
+            if getattr(c, "ControlTypeName", "") == "EditControl":
+                return c
+        except Exception:
+            pass
+        try:
+            stack.extend(c.GetChildren())
+        except Exception:
+            pass
+    return None
+
+
+def _set_search(hwnd: int, text: str) -> tuple[bool, str]:
+    """把搜索框写成 `text`（空串=清空）。返回 (是否成功, 用了哪条路径/错误)。"""
+    edit = _search_edit(hwnd)
+    if edit is None:
+        return False, ("E-UIA-004 找不到顶栏搜索输入框"
+                       f"（{SEARCH_BOX_TOKEN} 下没有 EditControl）")
+    auto = _auto()
+    pats = _patterns_available(edit)
+    try:
+        if pats.get("value"):
+            edit.GetPattern(auto.PatternId.ValuePattern).SetValue(text)
+            return True, "ValuePattern.SetValue"
+        if pats.get("legacy"):
+            edit.GetLegacyIAccessiblePattern().SetValue(text)
+            return True, "LegacyIAccessible.SetValue"
+    except Exception as exc:
+        return False, f"E-UIA-004 写搜索框异常 {type(exc).__name__}: {exc}"
+    return False, "E-UIA-004 搜索框既不支持 ValuePattern 也不支持 Legacy SetValue"
+
+
+def probe_search(hwnd: int, text: str, tree_path: str = "") -> dict:
+    """
+    诊断：把顶栏搜索框写成 `text`，等结果渲染，再把树 dump 出来。**只写搜索框，不点结果**。
+
+    用途是回答「会话列表要翻页时，能不能靠搜索直达」这个前置问题：
+    搜索框在 UIA 里只是一个 Edit，能不能写、结果条目长什么样，都要实测拿证据。
+    """
+    out: dict = {"ok": False, "text": text, "via": "", "dump": "", "error": ""}
+    try:
+        edit = _search_edit(hwnd)
+        if edit is None:
+            out["error"] = ("E-UIA-004 找不到顶栏搜索输入框"
+                            f"（{SEARCH_BOX_TOKEN} 下没有 EditControl）")
+            return out
+        out["edit_name"] = _ctrl_text(edit, depth=0)
+        out["patterns"] = _patterns_available(edit)
+        ok, via = _set_search(hwnd, text)
+        out["via"] = via
+        if not ok:
+            out["error"] = via
+            return out
+        time.sleep(1.5)          # 等下拉结果渲染
+        if tree_path:
+            out["dump"] = dump_tree(hwnd, tree_path)
+        out["ok"] = True
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        out["traceback"] = traceback.format_exc()[-600:]
+        return out
+
+
+#: 搜索下拉里的结果条目（实测：`list-item search-result-item`，Name 里混着
+#: 「来自: 我的好友」「(4人) 包含：xxx」「N条相关聊天记录」这类元信息）
+SEARCH_RESULT_TOKEN = "search-result-item"
+
+
+def _search_result_names(items) -> list[str]:
+    out = []
+    for it in items:
+        try:
+            out.append((it.Name or "").strip())
+        except Exception:
+            out.append("")
+    return out
+
+
+def open_chat_via_search(hwnd: int, want: str, timeout: float = 4.0) -> dict:
+    """
+    用顶栏搜索直达会话，绕开「会话列表要翻页/目标不在首屏」的问题。
+
+    ## 为什么需要这条备用路线
+
+    `open_chat` 只能在 `recent-contact-list` 的**当前子节点**里找目标。
+    会话多到要滚动时，目标根本不在树里（或不在首屏），按名字找不到就直接失败。
+    顶栏搜索是 QQ 自带的定位方式：写进关键字 → 结果列表里有该会话 → 点它。
+
+    ## 结果条目怎么认
+
+    实测 Name 形如：
+      · `Claritas-小清澈 来自: 我的好友`          （联系人）
+      · `小清澈教研室 (4人) 包含： Claritas-小清澈`（群）
+      · `示例昵称 2条相关聊天记录`                （聊天记录命中，不是会话）
+
+    所以排除含「相关聊天记录」的条目；再按「Name 前缀/包含 want」打分选最像的。
+    点完仍然用「标题含 want」做验收 —— 与 `open_chat` 同一条判据。
+    """
+    out = {"ok": False, "via": "search", "target": "", "clicked": "",
+           "candidates": [], "error": ""}
+    try:
+        ok, via = _set_search(hwnd, want)
+        if not ok:
+            out["error"] = via
+            return out
+        deadline = time.time() + timeout
+        items = []
+        while time.time() < deadline:
+            items = _find_all_by(hwnd, cls_has=SEARCH_RESULT_TOKEN, limit=20)
+            if items:
+                break
+            time.sleep(0.2)
+        names = _search_result_names(items)
+        out["candidates"] = names[:10]
+        if not items:
+            _set_search(hwnd, "")
+            out["error"] = f"E-QQ-008 搜索 '{want}' 没有结果（结果面板没渲染）"
+            return out
+
+        def _kind(nm: str) -> str:
+            """搜索结果条目类型：只有 group/contact 才是"打开会话"。"""
+            if "相关聊天记录" in nm:
+                return "record"
+            if nm.startswith("创建新的群聊"):
+                return "create"
+            if re.search(r"\(\s*\d+\s*人\s*\)", nm):
+                return "group"
+            if "来自:" in nm:
+                return "contact"
+            return "other"
+
+        def _score(nm: str) -> int:
+            if nm.startswith(want):
+                return 4
+            if want in nm:
+                return 3
+            if len(want) >= 6 and nm.startswith(want[:6]):
+                # 长群名在搜索结果里会被截断成「来自北交的好伙伴，苦...」
+                return 2
+            if nm and nm in want:
+                return 1
+            return 0
+
+        best, best_score = None, -1
+        # 先用「群 / 联系人」条目；都没有再退回 other（聊天记录/创建群聊一律不点）
+        for kinds in (("group", "contact"), ("other",)):
+            for it, nm in zip(items, names):
+                if _kind(nm) not in kinds:
+                    continue
+                sc = _score(nm)
+                if sc > best_score:
+                    best, best_score = it, sc
+            if best is not None:
+                break
+        if best is None or best_score <= 0:
+            _set_search(hwnd, "")
+            out["error"] = (f"E-QQ-008 搜索 '{want}' 只出聊天记录/其他结果，"
+                            f"没有会话条目：{names[:6]}")
+            return out
+        out["target"] = (best.Name or "")[:120]
+        pats = _patterns_available(best)
+        if pats.get("invoke"):
+            best.GetPattern(_auto().PatternId.InvokePattern).Invoke()
+            out["clicked"] = "InvokePattern"
+        elif pats.get("legacy"):
+            best.GetLegacyIAccessiblePattern().DoDefaultAction()
+            out["clicked"] = "LegacyIAccessible.DoDefaultAction"
+        else:
+            _set_search(hwnd, "")
+            out["error"] = "E-UIA-003 搜索结果条目既不支持 Invoke 也不支持 Legacy"
+            return out
+        # 验收：标题真的切到目标；顺手清空搜索框，把界面还原成列表态
+        cur = ""
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            c = _find_by(hwnd, cls_has=CHAT_TITLE_TOKEN)
+            cur = _ctrl_text(c).strip() if c is not None else ""
+            if want in cur:
+                _set_search(hwnd, "")
+                out.update({"ok": True, "error": ""})
+                out["target"] = cur
+                return out
+            time.sleep(0.2)
+        _set_search(hwnd, "")
+        out["error"] = (f"E-QQ-008 搜索结果点击后标题没变成目标"
+                        f"（当前='{cur}'，期望含 '{want}'）")
         return out
     except Exception as exc:
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -781,6 +1007,10 @@ def main() -> int:
                     help="CU：往当前打开会话发送这条文本（仅 hosted 小号面）")
     ap.add_argument("--send-resume", dest="send_resume", action="store_true",
                     help="CU：输入框里若仍是这句话就跳过重新写入，直接重试发送")
+    ap.add_argument("--probe-search", dest="probe_search", default="",
+                    help="诊断：把顶栏搜索框写成这个串并 dump 结果树（不点结果）")
+    ap.add_argument("--search-open", dest="search_open", default="",
+                    help="强制走顶栏搜索打开这个会话（验证搜索直达路线）")
     a = ap.parse_args()
 
     # `at` 必须由子进程自己打：父进程读到的可能是**上一次**留下的结果文件，
@@ -855,6 +1085,13 @@ def main() -> int:
         # CU 执行面的一次性读写（惰性导入 agent —— 只有用到才付这份开销）
         if a.list_sessions or a.read_messages > 0 or a.send_text:
             res["cu"] = _cu_actions(a)
+        if a.probe_search:
+            # 搜索要排在 open_chat 之后：先确保聊天页/列表已渲染
+            res["probe_search"] = probe_search(
+                main["hwnd"], a.probe_search,
+                tree_path=a.tree.replace(".", "-search.", 1) if a.tree else "")
+        if a.search_open:
+            res["search_open"] = open_chat_via_search(main["hwnd"], a.search_open)
 
         res["ok"] = True
         return _write(a.out, res)

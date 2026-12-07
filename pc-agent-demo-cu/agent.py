@@ -4175,8 +4175,19 @@ class Agent:
             # 该会话已经在队列里等着被回复，这时又发来一句：
             #   还要等 > 阈值 → 直接并进他待提交的上下文，不额外产生一次回复
             #   还要等 ≤ 阈值 → 不掺和，让他照常排队，这句之后单独回一次
-            piece = f"【{m.sender or '对方'}】：{user_text}"
+            sender = m.sender or '对方'
+            piece = f"【{sender}】：{user_text}"
+            it_before = self.queue.get(scope)
+            n_before = len(it_before.texts) if it_before is not None else 0
             verdict = self.queue.offer_followup(scope, piece, m.key, seq)
+            if verdict == "merged":
+                # 格式收敛（L3）：真正并入 texts 的这条，若与上一条同发送者则去掉重复前缀。
+                # 只对 merged 生效 —— deferred 进 late 桶的 piece 必须保留前缀
+                # （结转成新项时它是第一条，无前缀会丢发送者）。
+                it = self.queue.get(scope)
+                if it is not None and len(it.texts) > n_before:
+                    if self._last_sender_of(it.texts[:-1]) == sender:
+                        it.texts[-1] = user_text
             if verdict == "deferred":
                 # 该会话这一条**已经定稿**（回复生成好了/已粘进输入框）。
                 # 新消息不能并进去（那句话是按旧位置写好的），也不能丢
@@ -4208,6 +4219,20 @@ class Agent:
         self._round["handled"] += handled
         return handled
 
+    @staticmethod
+    def _last_sender_of(texts: list[str]) -> str:
+        """队列项 texts 里最后一条消息的发送者（格式收敛用）。
+
+        收敛后同发送者的后续行不带前缀，所以不能只看最后一行 ——
+        倒着找到最近一个带【…】：前缀的行，它的发送者就是当前末条的发送者。
+        """
+        for text in reversed(texts):
+            for line in reversed(text.split("\n")):
+                mm = re.match(r"^【(.+?)】：", line)
+                if mm:
+                    return mm.group(1)
+        return ""
+
     # ---------------------------------------------------- 结算：聚合 → 入队
     def flush(self, force: bool = False) -> bool:
         """
@@ -4225,7 +4250,17 @@ class Agent:
         batch = self.deb.take()
         scope = self.scope
         self.deb.note_round(scope, len(batch))     # 记录本轮条数 → 两档自适应
-        combined = "\n".join(f"【{p.sender}】：{p.content}" for p in batch)
+        # 格式收敛（L3）：同一发送者的连续消息只保留一个【发送者】：前缀，
+        # 不添加任何"已合并"说明 —— 减少前缀噪声对模型与向量检索的干扰。
+        parts: list[str] = []
+        prev_sender = None
+        for p in batch:
+            if p.sender != prev_sender:
+                parts.append(f"【{p.sender}】：{p.content}")
+                prev_sender = p.sender
+            else:
+                parts.append(p.content)
+        combined = "\n".join(parts)
         batch_seq = min((p.seq for p in batch if p.seq), default=0)
 
         ident = self._identity.get(scope) or {}

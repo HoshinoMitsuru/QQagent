@@ -24,10 +24,12 @@ import re
 import threading
 import time
 
-from . import paths
+from . import logrotate, paths
 
 MAX_BUFFER = 3000
 MAX_UI_LOG_BYTES = 4 * 1024 * 1024
+#: ui.log 归档保留几份。旧实现只留一份 `.1`，与 hostd 同样会丢历史。
+UI_LOG_KEEP = 10
 
 _LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s*(\S+)?\s*(.*)$")
 
@@ -132,15 +134,13 @@ class LogBus:
     def _write_file(self, row: dict) -> None:
         try:
             os.makedirs(paths.LOG_DIR, exist_ok=True)
-            if os.path.isfile(paths.UI_LOG_PATH) and \
-                    os.path.getsize(paths.UI_LOG_PATH) > MAX_UI_LOG_BYTES:
-                rotated = paths.UI_LOG_PATH + ".1"
-                try:
-                    if os.path.isfile(rotated):
-                        os.remove(rotated)
-                    os.replace(paths.UI_LOG_PATH, rotated)
-                except Exception:
-                    pass
+            if (os.path.isfile(paths.UI_LOG_PATH)
+                    and os.path.getsize(paths.UI_LOG_PATH) > MAX_UI_LOG_BYTES):
+                # 按大小触发一次归档（与启动时同一套逻辑，见 app/logrotate.py）。
+                # 旧实现只留一份 `.1`，下一次轮转就把它删了 —— 和 hostd 一样会丢历史。
+                # 这里文件是「写完就关」的，不持有句柄，所以 Windows 上 replace 安全。
+                logrotate.rotate_on_start(paths.UI_LOG_PATH, keep=UI_LOG_KEEP,
+                                          warn_bytes=0, legacy_suffixes=(".1",))
             with open(paths.UI_LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(f"[{row['clock']}] {row['tag']:<5} {row['text']}\n")
         except Exception:

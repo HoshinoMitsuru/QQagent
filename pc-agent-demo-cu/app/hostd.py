@@ -68,10 +68,14 @@ if _HERE not in sys.path:
 # `app.paths` 在导入期就把 QQ_AGENT_HOME 定死并写进 os.environ，
 # 而 agent.py 在**它自己**的导入期才去读 QQ_AGENT_HOME / _HEARTBEAT / _STOP。
 # 顺序反了，agent 就会把上下文和心跳写到别处去。
-from app import desktop, host, paths, winmsg  # noqa: E402
+from app import desktop, host, logrotate, paths, winmsg  # noqa: E402
 
 os.environ["QQ_AGENT_HEARTBEAT"] = paths.HEARTBEAT_PATH
 os.environ["QQ_AGENT_STOP"] = paths.STOP_PATH
+
+#: 启动时归档保留几份。20 份 ≈ 20 次重启的历史，按每天几次重启算够 3~5 天；
+#: 需要更长可按环境变量调（`HOSTD_LOG_KEEP=50`）。<=0 表示只归档不清理。
+HOSTD_LOG_KEEP = max(0, int(os.environ.get("HOSTD_LOG_KEEP", "20") or 20))
 
 PHASE_START = "启动"
 PHASE_DESKTOP = "接管桌面"
@@ -137,28 +141,23 @@ class _Tee:
 
 def _install_stdio():
     """把 stdout/stderr 换成 tee。返回日志文件对象（退出时要关）。"""
+    rot = None
     try:
         os.makedirs(paths.LOG_DIR, exist_ok=True)
-        # 每次启动**轮转**而不是覆盖：上一轮日志转存成 `.prev`，再开新文件。
+        # 每次启动**归档**而不是覆盖。原实现只把上一份挪成 `.prev`（留 1 份），
+        # 2026-12-07 复盘「连发聚合是否生效」时，凌晨那批 BUF/AGG 记录在两次重启后
+        # 永久消失，结论只能靠公式推演 —— 见 app/logrotate.py 模块说明。
         #
-        # 原实现是直接 "w" 覆盖，理由是「上一轮日志没意义，留着让人看错时间线」。
-        # 这个理由在 2026-12-07 被证伪了：那天两条回复因 E-SEND-003 被撤单，
-        # 而**日志是它们唯一的记录点**（`_give_up` 把全文写在这里）。重启一次，
-        # 281 字与 717 字的原文就永久没了，人连手动补发都做不到。
-        #
-        # 保留一份 `.prev` 就够查「上一次为什么失败」，同时时间线仍然是分开的
-        # （新文件只含本次启动的记录，不会和上一轮混在一起）。
-        try:
-            if os.path.isfile(host.HOSTD_LOG) and os.path.getsize(host.HOSTD_LOG) > 0:
-                os.replace(host.HOSTD_LOG, host.HOSTD_LOG + ".prev")
-        except Exception:
-            pass                      # 轮转失败不该阻断启动，覆盖退化为原行为
+        # 归档失败不阻断启动：没有日志也比没有宿主强。
+        rot = logrotate.rotate_on_start(host.HOSTD_LOG, keep=HOSTD_LOG_KEEP)
         f = open(host.HOSTD_LOG, "w", encoding="utf-8", buffering=1)
     except Exception:
         f = None
     tee = _Tee([f, sys.stdout])
     sys.stdout = tee
     sys.stderr = tee
+    if rot is not None:
+        log("LOG", "日志固化：" + logrotate.describe(rot))
     return f
 
 

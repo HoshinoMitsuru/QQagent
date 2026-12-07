@@ -68,10 +68,13 @@ if _HERE not in sys.path:
 # `app.paths` 在导入期就把 QQ_AGENT_HOME 定死并写进 os.environ，
 # 而 agent.py 在**它自己**的导入期才去读 QQ_AGENT_HOME / _HEARTBEAT / _STOP。
 # 顺序反了，agent 就会把上下文和心跳写到别处去。
-from app import desktop, host, paths, winmsg  # noqa: E402
+from app import desktop, host, logrotate, paths, winmsg  # noqa: E402
 
 os.environ["QQ_AGENT_HEARTBEAT"] = paths.HEARTBEAT_PATH
 os.environ["QQ_AGENT_STOP"] = paths.STOP_PATH
+
+#: 启动时归档保留几份。20 份 ≈ 20 次重启的历史；<=0 表示只归档不清理。
+HOSTD_LOG_KEEP = max(0, int(os.environ.get("HOSTD_LOG_KEEP", "20") or 20))
 
 PHASE_START = "启动"
 PHASE_DESKTOP = "接管桌面"
@@ -137,15 +140,24 @@ class _Tee:
 
 def _install_stdio():
     """把 stdout/stderr 换成 tee。返回日志文件对象（退出时要关）。"""
+    rot = None
     try:
         os.makedirs(paths.LOG_DIR, exist_ok=True)
-        # 每次启动重写（"w"）：上一轮的日志已经没有意义了，留着只会让人看错时间线。
+        # 每次启动**归档**而不是覆盖。原实现直接 `"w"` 覆盖，理由是「上一轮日志
+        # 没意义，留着会让人看错时间线」；2026-12-07 复盘发现这个理由站不住：
+        # 日志是隐藏桌面上发生的一切的唯一证据，覆盖一次就永久丢了。
+        # 归档规则见 app/logrotate.py（按 mtime 命名，保留 keep 份）。
+        #
+        # 归档失败不阻断启动：没有日志也比没有宿主强。
+        rot = logrotate.rotate_on_start(host.HOSTD_LOG, keep=HOSTD_LOG_KEEP)
         f = open(host.HOSTD_LOG, "w", encoding="utf-8", buffering=1)
     except Exception:
         f = None
     tee = _Tee([f, sys.stdout])
     sys.stdout = tee
     sys.stderr = tee
+    if rot is not None:
+        log("LOG", "日志固化：" + logrotate.describe(rot))
     return f
 
 

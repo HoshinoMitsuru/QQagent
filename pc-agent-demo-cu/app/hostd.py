@@ -139,7 +139,20 @@ def _install_stdio():
     """把 stdout/stderr 换成 tee。返回日志文件对象（退出时要关）。"""
     try:
         os.makedirs(paths.LOG_DIR, exist_ok=True)
-        # 每次启动重写（"w"）：上一轮的日志已经没有意义了，留着只会让人看错时间线。
+        # 每次启动**轮转**而不是覆盖：上一轮日志转存成 `.prev`，再开新文件。
+        #
+        # 原实现是直接 "w" 覆盖，理由是「上一轮日志没意义，留着让人看错时间线」。
+        # 这个理由在 2026-12-07 被证伪了：那天两条回复因 E-SEND-003 被撤单，
+        # 而**日志是它们唯一的记录点**（`_give_up` 把全文写在这里）。重启一次，
+        # 281 字与 717 字的原文就永久没了，人连手动补发都做不到。
+        #
+        # 保留一份 `.prev` 就够查「上一次为什么失败」，同时时间线仍然是分开的
+        # （新文件只含本次启动的记录，不会和上一轮混在一起）。
+        try:
+            if os.path.isfile(host.HOSTD_LOG) and os.path.getsize(host.HOSTD_LOG) > 0:
+                os.replace(host.HOSTD_LOG, host.HOSTD_LOG + ".prev")
+        except Exception:
+            pass                      # 轮转失败不该阻断启动，覆盖退化为原行为
         f = open(host.HOSTD_LOG, "w", encoding="utf-8", buffering=1)
     except Exception:
         f = None

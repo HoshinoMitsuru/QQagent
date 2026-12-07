@@ -2847,10 +2847,16 @@ class QQWindow:
         return _is_foreground(self.hwnd)
 
     def editor_text(self) -> str:
-        """当前输入框里的文本（用来验证粘贴是否真的成功）。"""
+        """当前输入框里的文本（用来验证粘贴是否真的成功）。
+
+        深度用 `collect_texts` 的默认值 6，而不是原来写死的 4：
+        长文本在 ProseMirror 里会多包几层（段落 / 折行容器），深度不够时
+        回读会**静默少读一段**，表现成「回读与预期不符（E-SEND-003）」，
+        而实际上字是写进去了。读深一点的代价只是多遍历几个节点。
+        """
         if self.editor is None:
             return ""
-        return "".join(collect_texts(self.editor, 4))
+        return "".join(collect_texts(self.editor))
 
     def editor_contains(self, text: str) -> bool:
         """
@@ -3213,12 +3219,26 @@ class QQWindow:
             target = (renderer if which else top) or top
             sent = W.send_text(target, text, mode="char")
             got = self.editor_text() or ""
+            # ---- 投完先等一拍再判（2026-12-07）----
+            # `SendMessageTimeout` 返回非 0 只代表消息进了队列；长文本在
+            # ProseMirror 里要重排（高度自适应），立刻回读会读到**还没画完**的中间态。
+            # 原实现一次不符就 `_clear_editor_wmchar` 清空重来，代价是：
+            # 字其实已经写进去了，却被自己清掉，三档来回折腾直到判失败。
+            # 先给它 150/300/600ms 三次机会，仍不符才认为这一档没落地。
+            if _norm_ws(got) != _norm_ws(text):
+                for _w in (0.15, 0.3, 0.6):
+                    time.sleep(_w)
+                    got = self.editor_text() or ""
+                    if _norm_ws(got) == _norm_ws(text):
+                        log("INFO", f"写入后回读延迟 {_w:.2f}s 才一致（{label} 档）")
+                        break
             tried.append({"档位": label, "投递条数": sent.get("delivered"),
+                          "回读长度": len(got), "期望长度": len(text),
                           "回读": got[:60]})
             if _norm_ws(got) == _norm_ws(text):
                 self.last_write_plan = label
                 return True
-            self._clear_editor_wmchar(top)      # 这一档没落地，清干净再试下一档
+            self._clear_editor_wmchar(top)      # 这一档确实没落地，清干净再试下一档
 
         report("E-SEND-003", "窗口消息写不进输入框（三档都试过了）",
                ctx={"尝试": tried, "顶层句柄": top, "渲染层句柄": renderer,
@@ -3369,10 +3389,38 @@ class QQWindow:
         # ⚠️ 用归一化空白后的比较，不要用原始子串比较。
         # QQ 编辑器的段落是独立节点，回读拿不到段间的 `\n`，
         # 而模型输出经常带空行分段 —— 原始比较会**永远失败**（实测卡了两小时）。
+        #
+        # ⚠️ 回读要**允许重试**（2026-12-07 加）：
+        # 实测过一种失败：`_type_via_wmchar` 内部回读已经通过（字确实写进去了），
+        # 但紧接着这里再读一次却不符 —— 中间只隔了 `wait_send_enabled()`。
+        # 那是 ProseMirror 在大段文本下重排（高度自适应、虚拟滚动）造成的时序问题，
+        # 不是位置写错。原实现一次不符就中止 → 重试三次 → **撤单**，
+        # 于是一条本来能发出去的回复被永久丢掉（02:23 与 02:25 各一条）。
+        #
+        # 现在：不符就等一拍再读，最多四轮。真写错的话四轮都读不对，照样拦得住；
+        # 只是把「还没画完」和「写错了」这两件事分开。
         got = self.editor_text()
         if want and not text_matches(want, got):
+            for _wait in (0.2, 0.4, 0.8, 1.2):
+                time.sleep(_wait)
+                got2 = self.editor_text()
+                if text_matches(want, got2):
+                    log("INFO", f"回读首次不符、再等 {_wait:.1f}s 后一致"
+                                f"（渲染延迟，不是位置写错）→ 照常发送")
+                    got = got2
+                    break
+                got = got2
+        if want and not text_matches(want, got):
+            # 诊断信息要给够：只写前 40 字看不出「少读了哪一段」。
+            # 长度对比能立刻区分「整体没写进去」和「少了一段」。
             report("E-SEND-003", "输入框回读与预期不符，已中止发送",
-                   ctx={"期望": clip(want, 40), "实际": clip(got, 40)})
+                   ctx={"期望长度": len(want), "实际长度": len(got),
+                        "期望归一化长度": len(norm_text(want)),
+                        "实际归一化长度": len(norm_text(got)),
+                        "期望开头": clip(want, 40),
+                        "实际开头": clip(got, 40),
+                        "说明": "已重读 4 次仍不符；长度差 = 大概率少写/多写了位置，"
+                                "长度相同 = 大概率字符被替换或输入法干扰"})
             self._abort_cleanup("回读不符")
             return False
         if want and want not in got:
@@ -4663,6 +4711,42 @@ class Agent:
         # 长回复在那里不好读；这一段要能直接复制出来用。
         if text:
             log("QUE", f"被放弃的回复原文（{len(text)} 字）：{text}")
+            # ---- 另外**独立归档**一份（2026-12-07）----
+            #
+            # 只写日志不够：日志在每次启动时会被轮转/覆盖，而这里的全文
+            # 往往是人工补发的唯一依据。2026-12-07 实测过一次教训 ——
+            # 两条被撤单的回复（281 字 / 717 字）只写在日志里，重启一次就
+            # 永久丢失了，连"该补什么"都无从查起。
+            # 这个文件是 append-only 的，不参与任何轮转。
+            self._archive_dropped(item, text)
+
+    def _archive_dropped(self, item, text: str) -> None:
+        """把被撤单的回复追加到 `state/dropped-replies.jsonl`（只增不删）。
+
+        为什么单独存：日志会轮转、pending-replies.json 会随撤单清空，
+        只有这份归档能回答「到底哪几条没发出去、位置是什么」。
+        读取示例：
+            `python -c "import json;[print(json.loads(l)['at'], json.loads(l)['chars']) for l in open('state/dropped-replies.jsonl',encoding='utf-8')]"`
+        """
+        try:
+            path = os.path.join(HERE, "state", "dropped-replies.jsonl")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            rec = {
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "scope": item.scope,
+                "display_name": item.display_name,
+                "uin": item.uin,
+                "fail_count": int(item.fail_count),
+                "last_fail": item.last_fail,
+                "chars": len(text),
+                "reply": text,
+            }
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as exc:            # noqa: BLE001
+            # 归档失败不该影响撤单本身，但必须留下痕迹（不能静默）
+            log("WARN", f"被撤单的回复没能归档（{type(exc).__name__}: {exc}）"
+                        f"—— 本条只存在于当前日志里，请及时手动备份")
 
     # ---------------------------------------------------- 待发回复的保全
     def _retry_delay(self, item) -> float:

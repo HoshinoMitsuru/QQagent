@@ -48,6 +48,11 @@ def make_cfg(tmpdir: str) -> dict:
         # 轮转状态也要隔离：它会记「哪些会话建过基线」，
         # 写到真实文件里会污染下一次运行（实测踩过）。
         "discovery": {"state_file": os.path.join(tmpdir, "rotation.json")},
+        # 2026-12-07 新增常驻路径白名单闸（空名单 fail-closed）。
+        # 这些是本节假 QQ 用到的测试标题，显式授权；闸的拒绝行为由 test_gate.py 覆盖。
+        "cu": {"open_chat_allow": [
+            "小明", "指令对象", "我方对照对象", "彩排对象",
+            "总读取对象", "上限用例", "桌游群", "不存在的人", "早就超限的人"]},
     })
     cfg["llm"]["system_prompt"] = "（测试用 system prompt）"
     return cfg

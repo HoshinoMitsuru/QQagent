@@ -499,6 +499,9 @@ def t12_read_path_diagnostics():
     agent.log = lambda tag, msg: buf.append((tag, msg))
     agent.report = lambda code, detail="", **kw: buf.append(("REPORT", code))
     try:
+        # 2026-12-07 新增 cu.open_chat_allow fail-closed 闸。本节测的是
+        # E-READ-001 分类，不是闸门本身——显式授权测试会话，别被闸拦在门外。
+        a.cfg.setdefault("cu", {})["open_chat_allow"] = ["测试会话"]
         agent.THROTTLE.reset()
         a.qq = _FakeQQ([m_me, agent.Message(sender="x", content="", direction="other", key="aid:3")])
         a.scope = "private:1"
@@ -898,6 +901,10 @@ def t15_never_lose_reply():
             #    那必须让队列真的被服务一次。原本这里写的是 dry_run=True，
             #    那只是因为它当时恰好等价于「不真发」而已。
             a = agent.Agent(cfg, no_send=True)
+            # 2026-12-07 起常驻路径也走 cu.open_chat_allow（空名单 fail-closed）。
+            # 这一节要验的是「已生成的回复不丢」，不是白名单拦截，故显式授权测试会话。
+            a.cfg.setdefault("cu", {})["open_chat_allow"] = [
+                "会话A", "会话B", "测试会话", "小明"]
             # 待发队列落盘到临时目录，别污染项目
             a._pending_path = lambda: os.path.join(TMP, "pending-replies.json")
             return a

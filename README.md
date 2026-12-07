@@ -80,7 +80,7 @@ UIA 坏状态随子进程退出消失。
 |---|---|
 | 只想把 exe 跑起来 | `pc-agent-demo-*/EXE使用说明.md` |
 | 让 Agent 调用 QQ（CLI 契约） | `pc-agent-demo-cu/CLI用法.md` |
-| 搞懂 V3 的机制与安全设计 | `pc-agent-demo-cu/README.md` + `cu/` 源码注释 |
+| 搞懂 V3 的机制与安全设计 | `pc-agent-demo-cu/CLI用法.md` + `cu/` 源码注释（`pc-agent-demo-cu/README.md` 是误置的 V2 旧文，开头已加勘误，仅作史料） |
 | 搞懂 V2 的机制与踩过的坑 | `pc-agent-demo-r4/README.md`（常驻化、坑对照表） |
 | 搞懂 V1 的技术难点 | `pc-agent-demo-vm/技术核实文档.md` |
 | 虚拟后台方案的调研与实测 | `pc-agent-demo-*/虚拟后台方案调研.md` |

@@ -195,7 +195,7 @@ class AttachExecutor(Executor):
         return [_dataclass_to_chat(m) for m in msgs]
 
     def send_text(self, text: str, *, armed: bool | None = None,
-                  expect_title: str = "") -> SendReceipt:
+                  expect_title: str = "", resume: bool = False) -> SendReceipt:
         # 确认锁先于一切 QQ 交互 —— 这是本执行面存在的意义之一
         if self.require_confirmation and armed is not True:
             raise ExecutorError("E-CU-004",
@@ -203,7 +203,9 @@ class AttachExecutor(Executor):
                                 {"策略": "attach=人工确认；hosted=全自主"})
         win = self._ensure_attached()
         try:
-            ok = win.send_text(text)
+            # resume 与 agent.QQWindow.send_text 同义：草稿已在输入框里就原地补按，
+            # 不重新粘贴。gate.py 会把 resume 透传到这里，签名必须与 hosted 面一致。
+            ok = win.send_text(text, resume=resume)
         except Exception as exc:
             mapped = EC.wrap(exc, "E-CU-001")
             raise ExecutorError(mapped.code, "发送链路抛出异常",

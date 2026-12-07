@@ -69,11 +69,12 @@ class FakeInner(Executor):
         self.calls.append(f"open_chat({name!r},{index})")
         return {"ok": True, "opened": name or f"index={index}"}
 
-    def read_recent(self, limit: int = 12):
+    def read_recent(self, limit: int = 12, expect_title: str = ""):
         self.calls.append(f"read_recent({limit})")
         return []
 
-    def send_text(self, text: str, *, armed: bool | None = None):
+    def send_text(self, text: str, *, armed: bool | None = None,
+                  resume: bool = False, expect_title: str = ""):
         self.calls.append(f"send_text({text!r},armed={armed})")
         if self.require_confirmation and armed is not True:
             raise ExecutorError("E-CU-004", "（内层确认锁）发送必须人工确认")

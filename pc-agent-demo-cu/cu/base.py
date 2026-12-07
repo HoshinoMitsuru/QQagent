@@ -169,11 +169,13 @@ class Executor(ABC):
 
     @abstractmethod
     def send_text(self, text: str, *, armed: bool | None = None,
-                  expect_title: str = "") -> SendReceipt:
+                  expect_title: str = "", resume: bool = False) -> SendReceipt:
         """往当前打开的会话发一条文本（内含读回验证）。
 
         armed 语义：None = 按 require_confirmation 的默认走；
         显式 False 在 require_confirmation 面上同样拒绝。
+        resume 语义：草稿已在输入框里时原地补按发送，不重新粘贴；
+        与 agent.QQWindow.send_text / hosted 面保持同一契约。
         """
 
     @abstractmethod

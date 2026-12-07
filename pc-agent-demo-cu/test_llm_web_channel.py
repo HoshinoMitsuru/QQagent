@@ -64,6 +64,7 @@ def make_cfg(home: str, api_base: str = "https://aligera.website",
              key: str = "sk-test-12345678") -> dict:
     return {
         "llm": {"api_base": api_base, "api_key": key, "api_key_file": "",
+                "channel": "companion",
                 "model": "deepseek-flash", "timeout_seconds": 5,
                 "system_prompt": "SP"},
         "chat": {"max_history_entries": 40, "min_llm_interval_seconds": 0},
@@ -90,14 +91,15 @@ def ok_lines(conv: str = "c-1", text: str = "收到") -> list[str]:
 
 
 class FakeResp:
-    """requests.Response 替身：status/text/iter_lines/close。"""
+    """requests.Response 替身：status/text/iter_lines/close/json。"""
 
-    def __init__(self, status=200, lines=None, text="", raise_after=None):
+    def __init__(self, status=200, lines=None, text="", raise_after=None, payload=None):
         self.status_code = status
         self.text = text
         self.encoding = None
         self._lines = list(lines or [])
         self._raise_after = raise_after   # 迭代完这些行后抛的异常（模拟断流）
+        self._payload = payload           # openai 通道的 JSON 响应体
         self.closed = False
 
     def iter_lines(self, decode_unicode=False):
@@ -105,6 +107,11 @@ class FakeResp:
             yield ln
         if self._raise_after is not None:
             raise self._raise_after
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
 
     def close(self):
         self.closed = True
@@ -148,6 +155,59 @@ check("生产旧配置 /v1 后缀被剥掉",
 c = agent.LLMClient(make_cfg(os.path.join(TMP, "u3"),
                              api_base="https://aligera.website/"))
 check("尾斜杠归一", c.url == "https://aligera.website/api/chat/stream/web", c.url)
+
+# ---------------------------------------------------------------- §1b 默认 openai
+section("§1b 默认通道 = 通用 openai（独立项目行为不变）")
+
+
+def openai_cfg(api_base="https://api.deepseek.com", channel=None):
+    cfg = make_cfg(os.path.join(TMP, "oa"), api_base=api_base)
+    if channel is None:
+        cfg["llm"].pop("channel", None)     # 缺省 = 不写 channel
+    else:
+        cfg["llm"]["channel"] = channel
+    return cfg
+
+
+c = agent.LLMClient(openai_cfg())
+check("缺省 channel → openai", c.channel == "openai", c.channel)
+check("缺省 url = /chat/completions",
+      c.url == "https://api.deepseek.com/chat/completions", c.url)
+c = agent.LLMClient(openai_cfg(channel="openai"))
+check("显式 openai url = /chat/completions",
+      c.url == "https://api.deepseek.com/chat/completions", c.url)
+c = agent.LLMClient(openai_cfg(api_base="https://api.deepseek.com/v1"))
+check("openai 不剥 /v1（保留通用兼容写法）",
+      c.url == "https://api.deepseek.com/v1/chat/completions", c.url)
+
+# openai 功能：上行 model/messages/temperature/max_tokens/stream=False，解析 choices
+oa_client = agent.LLMClient(openai_cfg())
+reply, err, stub = run_chat(
+    oa_client, [{"role": "system", "content": "SP"}, {"role": "user", "content": "hi"}],
+    resp=FakeResp(payload={"choices": [{"message": {"content": "  收到  "}}]}))
+check("openai 正常 JSON → 解析 choices 并 strip",
+      err is None and reply == "收到", f"{err} {reply!r}")
+url, kw = stub.calls[0]
+payload = kw["json"]
+check("openai url = /chat/completions", url.endswith("/chat/completions"), url)
+check("openai 上行 model/messages/temperature/max_tokens",
+      all(k in payload for k in ("model", "messages", "temperature", "max_tokens")),
+      str(payload))
+check("openai stream=False", kw.get("stream") is False, str(kw.get("stream")))
+check("openai timeout 是标量", kw.get("timeout") == 5.0, str(kw.get("timeout")))
+check("openai 不上行 message/client_time/conversation_id",
+      not any(k in payload for k in ("message", "client_time", "conversation_id")),
+      str(payload))
+# 无 choices → E-LLM-008
+_, err, _ = run_chat(oa_client, [{"role": "user", "content": "hi"}],
+                     resp=FakeResp(payload={"choices": []}))
+check("openai 无 choices → E-LLM-008",
+      err is not None and err.code == "E-LLM-008", str(err)[:120])
+# 非法 JSON → E-LLM-008
+_, err, _ = run_chat(oa_client, [{"role": "user", "content": "hi"}],
+                     resp=FakeResp(text="not json"))
+check("openai 响应非 JSON → E-LLM-008",
+      err is not None and err.code == "E-LLM-008", str(err)[:120])
 
 # ---------------------------------------------------------------- §2 payload
 section("§2 payload 形状与尾部 user 提取")

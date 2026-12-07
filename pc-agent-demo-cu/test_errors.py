@@ -238,12 +238,9 @@ def t5_llm_classification():
         ("500 → E-LLM-007", "E-LLM-007", dict(status=500, text="oops")),
         ("503 → E-LLM-007", "E-LLM-007", dict(status=503, text="unavailable")),
         ("422 → E-LLM-013", "E-LLM-013", dict(status=422, text="message too long")),
-        ("流尽无 done → E-LLM-014", "E-LLM-014", dict(status=200, lines=[])),
-        ("SSE 正常流 → 成功", None, dict(status=200, lines=[
-            'data: {"type": "conv", "conversation_id": "c-1", "turn_id": "t-1", "mode": "chat"}',
-            'data: {"type": "delta", "content": "收到"}',
-            'data: {"type": "done", "conversation_id": "c-1", "turn_id": "t-1"}',
-        ])),
+        ("无 choices → E-LLM-008", "E-LLM-008", dict(status=200, payload={"choices": []})),
+        ("正常 JSON → 成功", None, dict(status=200, payload={
+            "choices": [{"message": {"content": "收到"}}]})),
         ("连接失败 → E-LLM-002", "E-LLM-002",
          dict(exc=requests.exceptions.ConnectionError("dns"))),
         ("连接超时 → E-LLM-003", "E-LLM-003",

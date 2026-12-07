@@ -3,7 +3,9 @@
   "_密钥说明": "2026-09-28 起密钥就只有这一处：本文件的 llm.api_key（唯一主存储）。界面里填的 Key 直接写进本文件。本文件已被 .gitignore 排除（pc-agent-demo*/config.json），不会进仓库；仓库里保留的是 config.example.json 这个模板。llm.api_key 留空时会回退到 api_key_file（默认 secrets.local.json，旧配置的只读后备），按 api_key_json_keys 顺序找第一个非空值。",
   "_警示": "本文件含密钥，必须保持被 .gitignore 覆盖。提交前用 git check-ignore -v config.json 确认，并跑一遍 tools/check_sensitive.py。",
   "llm": {
-    "api_base": "https://aligera.website",
+    "api_base": "https://api.deepseek.com",
+    "_channel说明": "openai（默认）= 通用 OpenAI 兼容 /chat/completions，直连 DeepSeek 等任意接口，上行 model/messages/temperature/max_tokens 并解析 choices；companion = ai-web-page 的 /api/chat/stream/web 陪伴通道（人格/时间注入/长期记忆由服务端负责，本端只发尾部 user 消息并解析 SSE，model/temperature/max_tokens 失效）。独立项目默认 openai，只有本部署才填 companion。",
+    "channel": "openai",
     "api_key": "",
     "api_key_file": "secrets.local.json",
     "api_key_json_keys": [

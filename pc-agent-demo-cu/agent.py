@@ -383,7 +383,9 @@ def process_path(pid: int) -> str:
 # ============================================================ 配置
 DEFAULTS = {
     "llm": {
-        "api_base": "https://aligera.website",
+        "api_base": "https://api.deepseek.com",
+        # openai（默认）= 通用 /chat/completions；companion = ai-web-page 陪伴通道
+        "channel": "openai",
         "api_key": "",
         # 相对路径按本脚本所在目录解析；该文件已被 .gitignore 排除
         "api_key_file": "secrets.local.json",
@@ -1616,29 +1618,36 @@ def text_matches(want: str, got: str) -> bool:
 
 
 class LLMClient:
-    """陪伴通道客户端：调 ai-web-page 的 /api/chat/stream/web（与 Web/桌面端同一端点）。
+    """模型客户端：默认走通用 OpenAI 兼容 /chat/completions；陪伴通道为可选项。
 
-    2026-12-07 通道统一（ai-web-page/docs/companion-channel-refactor-2026-12-07.md）：
-    不再走 relay 的 /v1/chat/completions 透传 —— 人格、时间注入、长期记忆写入
-    全部由服务端主流水线负责。本端只做三件事：
-      1. 从本地历史提取「本轮待发送的用户消息」（与 Agent._server_texts 同语义）；
-      2. 上行 message + client_time + conversation_id（有则带）；
-      3. 解析 SSE：conv 帧 → 持久化服务端会话 id；delta → 拼接；done/stopped → 结束。
+    Sealdice-AIChat 是独立项目，默认行为必须与改造前一致：直连任意 OpenAI 兼容
+    接口（DeepSeek 等），上行 model/messages/temperature/max_tokens，解析 choices。
 
-    model/temperature/max_tokens 对本通道失效（由服务端决定），字段保留仅作诊断。
+    llm.channel 可选：
+      - "openai"（默认）：通用 /chat/completions，非流式，解析 choices[0].message.content。
+      - "companion"：ai-web-page 的 /api/chat/stream/web（与 Web/桌面端同一端点）。
+        人格、时间注入、长期记忆写入全部由服务端主流水线负责；本端只提取尾部 user
+        消息、上行 message+client_time+conversation_id，解析 SSE（conv/delta/done）。
+        model/temperature/max_tokens 对本通道失效（由服务端决定），字段保留仅作诊断。
+
+    2026-12-07 通道统一见 ai-web-page/docs/companion-channel-refactor-2026-12-07.md。
     """
 
     def __init__(self, cfg: dict, conv_store=None):
         self.cfg = cfg
         self.api_key = resolve_api_key(cfg)
+        self.channel = (cfg["llm"].get("channel") or "openai").strip().lower()
         base = (cfg["llm"].get("api_base") or "").rstrip("/")
-        # 兼容生产旧配置的 /v1 后缀（relay 时代的地址写法）
-        if base.endswith("/v1"):
-            base = base[:-len("/v1")]
-        self.url = base + "/api/chat/stream/web"
-        self.model = cfg["llm"].get("model")    # 仅诊断用：本通道模型由服务端决定
+        if self.channel == "companion":
+            # 兼容生产旧配置的 /v1 后缀（relay 时代的地址写法）
+            if base.endswith("/v1"):
+                base = base[:-len("/v1")]
+            self.url = base + "/api/chat/stream/web"
+        else:
+            self.url = base + "/chat/completions"
+        self.model = cfg["llm"].get("model")
         self.timeout = float(cfg["llm"].get("timeout_seconds") or 60)
-        self.conv_store = conv_store            # ConversationStore：按 scope 持久化服务端会话 id
+        self.conv_store = conv_store            # ConversationStore：陪伴通道按 scope 持久化服务端会话 id
         self._last_call = 0.0
 
     @property
@@ -1651,22 +1660,76 @@ class LLMClient:
         if gap > 0 and delta < gap:
             time.sleep(gap - delta)
 
-    def chat(self, messages: list[dict], scope: str | None = None) -> str:
+    # ── 两通道共用的请求 / 状态分类助手 ──
+    def _post(self, payload: dict, headers: dict, stream: bool = False):
+        """发一次 POST，把连接阶段的异常统一分类成错误码（两通道同口径）。"""
+        timeout = (self.timeout, self.timeout) if stream else self.timeout
+        try:
+            return requests.post(self.url, headers=headers, json=payload,
+                                 stream=stream, timeout=timeout)
+        except requests.exceptions.ConnectTimeout as exc:
+            raise EC.AppError("E-LLM-003", f"连接阶段超时（{self.timeout}s）：{exc}",
+                              {"url": self.url}) from exc
+        except requests.exceptions.ReadTimeout as exc:
+            raise EC.AppError("E-LLM-003", f"等待响应超时（{self.timeout}s）：{exc}",
+                              {"url": self.url}) from exc
+        except requests.exceptions.SSLError as exc:
+            raise EC.AppError("E-LLM-002", f"TLS 握手失败：{exc}", {"url": self.url}) from exc
+        except requests.exceptions.ProxyError as exc:
+            raise EC.AppError("E-LLM-002", f"代理异常：{exc}", {"url": self.url}) from exc
+        except requests.exceptions.ConnectionError as exc:
+            raise EC.AppError("E-LLM-002", f"连接失败（DNS 或网络不通）：{exc}",
+                              {"url": self.url}) from exc
+        except requests.exceptions.Timeout as exc:
+            raise EC.AppError("E-LLM-003", f"请求超时：{exc}", {"url": self.url}) from exc
+        except Exception as exc:
+            # ⚠️ 兜底码**不能断言一个具体根因**（见 E-LLM-012 的说明）：
+            # 没预料到的异常打成「网络问题」会把排查引向错误方向。
+            raise EC.wrap(exc, "E-LLM-012") from exc
+
+    def _check_status(self, resp) -> None:
+        """非 200 时按状态码分类抛错（两通道共用，422→013 也共用）。
+
+        401（密钥错）、404（地址/模型错）、422（请求被拒，如 message 超 8000 字符）、
+        429（限流）、500（服务端挂了）—— 处理动作完全不同：改密钥 / 改地址 /
+        缩短消息 / 等一会儿 / 什么都不用做。分类后界面和日志能直接告诉你该动哪里。
         """
-        调一次陪伴通道。失败时抛带错误码的 `AppError`。
+        if resp.status_code == 200:
+            return
+        snippet = resp.text[:300]
+        ctx = {"HTTP": resp.status_code, "url": self.url}
+        if self.channel != "companion":
+            ctx["model"] = self.model
+        resp.close()
+        if resp.status_code in (401, 403):
+            # 现场带上「本次所用密钥的掩码」——服务端 401 回显的是它收到的
+            # key 的尾部（如 ****19d6），用户要能对上「拒的是哪把」。
+            from app.settings import _mask as mask_key
+            ctx["本次所用密钥(掩码)"] = mask_key(self.api_key) if self.api_key else "(空)"
+            raise EC.AppError("E-LLM-004",
+                              f"服务端拒绝了这次鉴权：{snippet}", ctx)
+        if resp.status_code == 404:
+            raise EC.AppError("E-LLM-005",
+                              f"接口或模型不存在：{snippet}", ctx)
+        if resp.status_code == 422:
+            raise EC.AppError("E-LLM-013",
+                              f"请求被服务端拒绝（字段不合法或超限）：{snippet}", ctx)
+        if resp.status_code == 429:
+            raise EC.AppError("E-LLM-006",
+                              f"被限流或额度用尽：{snippet}", ctx)
+        if 500 <= resp.status_code < 600:
+            raise EC.AppError("E-LLM-007",
+                              f"服务端错误：{snippet}", ctx)
+        # 其余 4xx：多半是请求体不合法，归到地址/请求那一类最好排查
+        raise EC.AppError("E-LLM-005",
+                          f"HTTP {resp.status_code}（请求被拒）：{snippet}", ctx)
 
-        ## 为什么要按状态码分类
+    def chat(self, messages: list[dict], scope: str | None = None) -> str:
+        """调一次模型。失败时抛带错误码的 `AppError`。
 
-        401（密钥错）、404（地址错）、422（请求被拒，如 message 超 8000 字符）、
-        429（限流）、500（服务端挂了）—— 这几件事的**处理动作完全不同**：
-        改密钥 / 改地址 / 缩短消息 / 等一会儿 / 什么都不用做。
-        分类之后，界面和日志都能直接告诉你该动哪里。
-
-        ## 为什么断流要单独一个码（E-LLM-014）
-
-        SSE 是长连接：HTTP 200 已经返回，生成到一半网络仍可能断。
-        半截回复**绝不能发出去** —— 抛错作废本条，下一轮带完整上下文重来。
-        把它混进 E-LLM-002「连不上」会误导排查方向（连接明明建立过）。
+        公共前置（密钥/编码检查、限速）后按 channel 分派：
+        openai → _chat_openai（通用 /chat/completions）；
+        companion → _chat_companion（/api/chat/stream/web，scope 用于 conv 持久化）。
         """
         if not self.api_key:
             raise EC.AppError("E-LLM-001",
@@ -1678,7 +1741,48 @@ class LLMClient:
         check_ascii_for_header(self.api_key, "API Key")
         check_ascii_for_header(self.url, "接口地址")
         self.wait_turn()
+        self._last_call = time.time()
+        if self.channel == "companion":
+            return self._chat_companion(messages, scope)
+        return self._chat_openai(messages)
 
+    def _chat_openai(self, messages: list[dict]) -> str:
+        """通用 OpenAI 兼容通道：非流式 /chat/completions，解析 choices。"""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": float(self.cfg["llm"].get("temperature") or 1.0),
+            "max_tokens": int(self.cfg["llm"].get("max_tokens") or 800),
+            "stream": False,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        resp = self._post(payload, headers, stream=False)
+        self._check_status(resp)
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise EC.AppError("E-LLM-008",
+                              f"响应不是合法 JSON：{resp.text[:200]}") from exc
+        choices = data.get("choices") or []
+        if not choices:
+            err = (data.get("error") or {})
+            raise EC.AppError("E-LLM-008",
+                              f"响应里没有 choices：{str(data)[:300]}",
+                              {"error.message": err.get("message", "") if isinstance(err, dict) else ""})
+        return (choices[0].get("message") or {}).get("content", "").strip()
+
+    def _chat_companion(self, messages: list[dict], scope: str | None) -> str:
+        """陪伴通道：/api/chat/stream/web，SSE 解析 + conv 持久化。
+
+        ## 为什么断流要单独一个码（E-LLM-014）
+
+        SSE 是长连接：HTTP 200 已经返回，生成到一半网络仍可能断。
+        半截回复**绝不能发出去** —— 抛错作废本条，下一轮带完整上下文重来。
+        把它混进 E-LLM-002「连不上」会误导排查方向（连接明明建立过）。
+        """
         # 提取「本轮待发送的用户消息」：最后一条 assistant 之后的全部 user 消息。
         # 与 Agent._server_texts 同语义：上次回复成功后会 push 一条 assistant("auto")，
         # 它就是天然的「上轮已处理」边界；上次生成失败的 user 消息留在历史里，
@@ -1705,57 +1809,8 @@ class LLMClient:
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
         }
-        self._last_call = time.time()
-
-        try:
-            resp = requests.post(self.url, headers=headers, json=payload,
-                                 stream=True, timeout=(self.timeout, self.timeout))
-        except requests.exceptions.ConnectTimeout as exc:
-            raise EC.AppError("E-LLM-003", f"连接阶段超时（{self.timeout}s）：{exc}",
-                              {"url": self.url}) from exc
-        except requests.exceptions.ReadTimeout as exc:
-            raise EC.AppError("E-LLM-003", f"等待响应超时（{self.timeout}s）：{exc}",
-                              {"url": self.url}) from exc
-        except requests.exceptions.SSLError as exc:
-            raise EC.AppError("E-LLM-002", f"TLS 握手失败：{exc}", {"url": self.url}) from exc
-        except requests.exceptions.ProxyError as exc:
-            raise EC.AppError("E-LLM-002", f"代理异常：{exc}", {"url": self.url}) from exc
-        except requests.exceptions.ConnectionError as exc:
-            raise EC.AppError("E-LLM-002", f"连接失败（DNS 或网络不通）：{exc}",
-                              {"url": self.url}) from exc
-        except requests.exceptions.Timeout as exc:
-            raise EC.AppError("E-LLM-003", f"请求超时：{exc}", {"url": self.url}) from exc
-        except Exception as exc:
-            # ⚠️ 兜底码**不能断言一个具体根因**（见 E-LLM-012 的说明）：
-            # 没预料到的异常打成「网络问题」会把排查引向错误方向。
-            raise EC.wrap(exc, "E-LLM-012") from exc
-
-        if resp.status_code != 200:
-            snippet = resp.text[:300]
-            resp.close()
-            ctx = {"HTTP": resp.status_code, "url": self.url}
-            if resp.status_code in (401, 403):
-                # 现场带上「本次所用密钥的掩码」——服务端 401 回显的是它收到的
-                # key 的尾部（如 ****19d6），用户要能对上「拒的是哪把」。
-                from app.settings import _mask as mask_key
-                ctx["本次所用密钥(掩码)"] = mask_key(self.api_key) if self.api_key else "(空)"
-                raise EC.AppError("E-LLM-004",
-                                  f"服务端拒绝了这次鉴权：{snippet}", ctx)
-            if resp.status_code == 404:
-                raise EC.AppError("E-LLM-005",
-                                  f"接口不存在：{snippet}", ctx)
-            if resp.status_code == 422:
-                raise EC.AppError("E-LLM-013",
-                                  f"请求被服务端拒绝（字段不合法或超限）：{snippet}", ctx)
-            if resp.status_code == 429:
-                raise EC.AppError("E-LLM-006",
-                                  f"被限流或额度用尽：{snippet}", ctx)
-            if 500 <= resp.status_code < 600:
-                raise EC.AppError("E-LLM-007",
-                                  f"服务端错误：{snippet}", ctx)
-            # 其余 4xx：多半是请求体不合法，归到地址/请求那一类最好排查
-            raise EC.AppError("E-LLM-005",
-                              f"HTTP {resp.status_code}（请求被拒）：{snippet}", ctx)
+        resp = self._post(payload, headers, stream=True)
+        self._check_status(resp)
 
         # ── SSE 解析 ──
         # 服务端方言：data: {"type": "conv"|"delta"|"done"|"stopped"|...}。

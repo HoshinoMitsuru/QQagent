@@ -188,22 +188,30 @@ def t4_wrap_mapping():
 
 # ============================================================ 5 LLM 分类
 class _FakeResp:
-    def __init__(self, status, payload=None, text=""):
+    def __init__(self, status, payload=None, text="", lines=None):
         self.status_code = status
         self._payload = payload
         self.text = text or json.dumps(payload or {}, ensure_ascii=False)
+        self._lines = list(lines or [])
+        self.encoding = "utf-8"
 
     def json(self):
         if self._payload is None:
             raise ValueError("not json")
         return self._payload
 
+    def iter_lines(self, decode_unicode=False):
+        return iter(self._lines)
 
-def _llm_case(status=None, payload=None, text="", exc=None):
+    def close(self):
+        pass
+
+
+def _llm_case(status=None, payload=None, text="", exc=None, lines=None):
     """用假的 requests.post 跑一次 chat()，返回错误码（成功返回 None）。"""
     orig = agent.requests.post
     agent.requests.post = lambda *a, **k: (_ for _ in ()).throw(exc) if exc else \
-        _FakeResp(status, payload, text)
+        _FakeResp(status, payload, text, lines)
     try:
         cfg = agent.load_config()
         cfg["llm"]["api_key"] = "sk-fake-for-test"
@@ -229,7 +237,13 @@ def t5_llm_classification():
         ("429 → E-LLM-006", "E-LLM-006", dict(status=429, text="rate limited")),
         ("500 → E-LLM-007", "E-LLM-007", dict(status=500, text="oops")),
         ("503 → E-LLM-007", "E-LLM-007", dict(status=503, text="unavailable")),
-        ("无 choices → E-LLM-008", "E-LLM-008", dict(status=200, payload={"id": "x"})),
+        ("422 → E-LLM-013", "E-LLM-013", dict(status=422, text="message too long")),
+        ("流尽无 done → E-LLM-014", "E-LLM-014", dict(status=200, lines=[])),
+        ("SSE 正常流 → 成功", None, dict(status=200, lines=[
+            'data: {"type": "conv", "conversation_id": "c-1", "turn_id": "t-1", "mode": "chat"}',
+            'data: {"type": "delta", "content": "收到"}',
+            'data: {"type": "done", "conversation_id": "c-1", "turn_id": "t-1"}',
+        ])),
         ("连接失败 → E-LLM-002", "E-LLM-002",
          dict(exc=requests.exceptions.ConnectionError("dns"))),
         ("连接超时 → E-LLM-003", "E-LLM-003",

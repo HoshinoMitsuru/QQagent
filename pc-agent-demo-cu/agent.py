@@ -383,7 +383,7 @@ def process_path(pid: int) -> str:
 # ============================================================ 配置
 DEFAULTS = {
     "llm": {
-        "api_base": "https://api.deepseek.com",
+        "api_base": "https://aligera.website",
         "api_key": "",
         # 相对路径按本脚本所在目录解析；该文件已被 .gitignore 排除
         "api_key_file": "secrets.local.json",
@@ -1124,6 +1124,7 @@ class ConversationStore:
                 "cont": {"active": bool(cont.get("active")),
                          "last_at": float(cont.get("last_at") or 0.0)},
                 "used_at": float(row.get("used_at") or 0.0),
+                "server_conv": str(row.get("server_conv") or ""),
             }
             self._saved_ever.add(scope)
         if self._book:
@@ -1184,6 +1185,7 @@ class ConversationStore:
                 "continuous": {"active": row["cont"]["active"],
                                "last_at": row["cont"]["last_at"]},
                 "history": row["history"].to_dict(),
+                "server_conv": row.get("server_conv") or "",
             }
             tmp = fp + ".tmp"
             try:
@@ -1223,6 +1225,7 @@ class ConversationStore:
             "cont": {"active": bool(cont.get("active")),
                      "last_at": float(cont.get("last_at") or 0.0)},
             "used_at": float(row.get("used_at") or 0.0),
+            "server_conv": str(row.get("server_conv") or ""),
         }
         return True
 
@@ -1236,6 +1239,7 @@ class ConversationStore:
                     "history": History(self.max_entries, self.system_prompt),
                     "cont": {"active": False, "last_at": 0.0},
                     "used_at": time.time(),
+                    "server_conv": "",
                 }
                 self._book[scope] = row
                 self._prune()
@@ -1246,6 +1250,14 @@ class ConversationStore:
 
     def history(self, scope: str) -> History:
         return self.book(scope)["history"]
+
+    def server_conversation_id(self, scope: str) -> str:
+        """该 scope 对应的服务端会话 id（陪伴通道 /api/chat/stream/web 的 conv 帧）。"""
+        return str(self.book(scope).get("server_conv") or "")
+
+    def set_server_conversation_id(self, scope: str, conv_id: str) -> None:
+        """记录/清空服务端会话 id。book() 自动标脏，随 save() 落盘。"""
+        self.book(scope)["server_conv"] = str(conv_id or "")
 
     def scopes(self) -> list[str]:
         return sorted(self._book, key=lambda s: -self._book[s]["used_at"])
@@ -1604,13 +1616,29 @@ def text_matches(want: str, got: str) -> bool:
 
 
 class LLMClient:
-    def __init__(self, cfg: dict):
+    """陪伴通道客户端：调 ai-web-page 的 /api/chat/stream/web（与 Web/桌面端同一端点）。
+
+    2026-12-07 通道统一（ai-web-page/docs/companion-channel-refactor-2026-12-07.md）：
+    不再走 relay 的 /v1/chat/completions 透传 —— 人格、时间注入、长期记忆写入
+    全部由服务端主流水线负责。本端只做三件事：
+      1. 从本地历史提取「本轮待发送的用户消息」（与 Agent._server_texts 同语义）；
+      2. 上行 message + client_time + conversation_id（有则带）；
+      3. 解析 SSE：conv 帧 → 持久化服务端会话 id；delta → 拼接；done/stopped → 结束。
+
+    model/temperature/max_tokens 对本通道失效（由服务端决定），字段保留仅作诊断。
+    """
+
+    def __init__(self, cfg: dict, conv_store=None):
         self.cfg = cfg
         self.api_key = resolve_api_key(cfg)
         base = (cfg["llm"].get("api_base") or "").rstrip("/")
-        self.url = base + "/chat/completions"
-        self.model = cfg["llm"].get("model")
+        # 兼容生产旧配置的 /v1 后缀（relay 时代的地址写法）
+        if base.endswith("/v1"):
+            base = base[:-len("/v1")]
+        self.url = base + "/api/chat/stream/web"
+        self.model = cfg["llm"].get("model")    # 仅诊断用：本通道模型由服务端决定
         self.timeout = float(cfg["llm"].get("timeout_seconds") or 60)
+        self.conv_store = conv_store            # ConversationStore：按 scope 持久化服务端会话 id
         self._last_call = 0.0
 
     @property
@@ -1623,18 +1651,22 @@ class LLMClient:
         if gap > 0 and delta < gap:
             time.sleep(gap - delta)
 
-    def chat(self, messages: list[dict]) -> str:
+    def chat(self, messages: list[dict], scope: str | None = None) -> str:
         """
-        调一次模型。失败时抛带错误码的 `AppError`。
+        调一次陪伴通道。失败时抛带错误码的 `AppError`。
 
         ## 为什么要按状态码分类
 
-        原来这里是 `if resp.status_code != 200: raise RuntimeError(f"HTTP {code}: {text}")`，
-        于是 401（密钥错）、404（模型名错）、429（限流）、500（服务端挂了）
-        在日志里长成一个样子 —— 而这四件事的**处理动作完全不同**：
-        改密钥 / 改模型名 / 等一会儿 / 什么都不用做。
-
+        401（密钥错）、404（地址错）、422（请求被拒，如 message 超 8000 字符）、
+        429（限流）、500（服务端挂了）—— 这几件事的**处理动作完全不同**：
+        改密钥 / 改地址 / 缩短消息 / 等一会儿 / 什么都不用做。
         分类之后，界面和日志都能直接告诉你该动哪里。
+
+        ## 为什么断流要单独一个码（E-LLM-014）
+
+        SSE 是长连接：HTTP 200 已经返回，生成到一半网络仍可能断。
+        半截回复**绝不能发出去** —— 抛错作废本条，下一轮带完整上下文重来。
+        把它混进 E-LLM-002「连不上」会误导排查方向（连接明明建立过）。
         """
         if not self.api_key:
             raise EC.AppError("E-LLM-001",
@@ -1646,27 +1678,44 @@ class LLMClient:
         check_ascii_for_header(self.api_key, "API Key")
         check_ascii_for_header(self.url, "接口地址")
         self.wait_turn()
+
+        # 提取「本轮待发送的用户消息」：最后一条 assistant 之后的全部 user 消息。
+        # 与 Agent._server_texts 同语义：上次回复成功后会 push 一条 assistant("auto")，
+        # 它就是天然的「上轮已处理」边界；上次生成失败的 user 消息留在历史里，
+        # 下一轮会再次进入 message（重带语义与旧直连通道一致）。
+        texts = []
+        for m in reversed(messages):
+            if m.get("role") == "assistant":
+                break
+            if m.get("role") == "user" and m.get("content"):
+                texts.append(str(m["content"]))
+        texts.reverse()
         payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": float(self.cfg["llm"].get("temperature") or 1.0),
-            "max_tokens": int(self.cfg["llm"].get("max_tokens") or 800),
-            "stream": False,
+            "message": "\n".join(texts),
+            # 服务端据此注入实时环境上下文（当前时间）；不带则按服务端时区兜底
+            "client_time": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
+        conv_id = ""
+        if scope and self.conv_store is not None:
+            conv_id = self.conv_store.server_conversation_id(scope)
+        if conv_id:
+            payload["conversation_id"] = conv_id
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
+            "Accept": "text/event-stream",
         }
         self._last_call = time.time()
 
         try:
-            resp = requests.post(self.url, headers=headers, json=payload, timeout=self.timeout)
+            resp = requests.post(self.url, headers=headers, json=payload,
+                                 stream=True, timeout=(self.timeout, self.timeout))
         except requests.exceptions.ConnectTimeout as exc:
             raise EC.AppError("E-LLM-003", f"连接阶段超时（{self.timeout}s）：{exc}",
                               {"url": self.url}) from exc
         except requests.exceptions.ReadTimeout as exc:
             raise EC.AppError("E-LLM-003", f"等待响应超时（{self.timeout}s）：{exc}",
-                              {"url": self.url, "max_tokens": payload["max_tokens"]}) from exc
+                              {"url": self.url}) from exc
         except requests.exceptions.SSLError as exc:
             raise EC.AppError("E-LLM-002", f"TLS 握手失败：{exc}", {"url": self.url}) from exc
         except requests.exceptions.ProxyError as exc:
@@ -1677,54 +1726,92 @@ class LLMClient:
         except requests.exceptions.Timeout as exc:
             raise EC.AppError("E-LLM-003", f"请求超时：{exc}", {"url": self.url}) from exc
         except Exception as exc:
-            # ⚠️ 兜底码**不能断言一个具体根因**。
-            #
-            # 这里以前写的是 `EC.wrap(exc, "E-LLM-002")` —— 而 E-LLM-002 的标题是
-            # 「连不上模型接口」。于是任何一个没预料到的异常都会被打成「网络问题」，
-            # 用户拿到一屏「网络不通/DNS/代理」的建议，而真正的根因（比如密钥里混了中文）
-            # 被埋在最后一行「详情」里。**假诊断比不报错更坏。**
-            # 现在兜底到一个中性的码，并明确声明「不代表网络有问题」。
+            # ⚠️ 兜底码**不能断言一个具体根因**（见 E-LLM-012 的说明）：
+            # 没预料到的异常打成「网络问题」会把排查引向错误方向。
             raise EC.wrap(exc, "E-LLM-012") from exc
 
         if resp.status_code != 200:
             snippet = resp.text[:300]
-            ctx = {"HTTP": resp.status_code, "url": self.url, "model": self.model}
+            resp.close()
+            ctx = {"HTTP": resp.status_code, "url": self.url}
             if resp.status_code in (401, 403):
-                # 2026-09-28：现场带上「本次所用密钥的掩码」——服务端 401 回显
-                # 的是它收到的 key 的尾部（如 ****19d6），用户要能对上「拒的是哪把」。
-                # 历史误判：界面掩码（sk-e••••••••da1b）与回显（****19d6）对不上号，
-                # 被当成「掩码被用于请求」。实际请求链路永远用真 key——掩码里的
-                # • 过不了 latin-1 编码，请求根本发不出去（见 settings._is_mask）。
+                # 现场带上「本次所用密钥的掩码」——服务端 401 回显的是它收到的
+                # key 的尾部（如 ****19d6），用户要能对上「拒的是哪把」。
                 from app.settings import _mask as mask_key
                 ctx["本次所用密钥(掩码)"] = mask_key(self.api_key) if self.api_key else "(空)"
                 raise EC.AppError("E-LLM-004",
                                   f"服务端拒绝了这次鉴权：{snippet}", ctx)
             if resp.status_code == 404:
                 raise EC.AppError("E-LLM-005",
-                                  f"接口或模型不存在：{snippet}", ctx)
+                                  f"接口不存在：{snippet}", ctx)
+            if resp.status_code == 422:
+                raise EC.AppError("E-LLM-013",
+                                  f"请求被服务端拒绝（字段不合法或超限）：{snippet}", ctx)
             if resp.status_code == 429:
                 raise EC.AppError("E-LLM-006",
                                   f"被限流或额度用尽：{snippet}", ctx)
             if 500 <= resp.status_code < 600:
                 raise EC.AppError("E-LLM-007",
                                   f"服务端错误：{snippet}", ctx)
-            # 其余 4xx：多半是请求体不合法（模型名、参数越界），归到地址/模型那一类最好排查
+            # 其余 4xx：多半是请求体不合法，归到地址/请求那一类最好排查
             raise EC.AppError("E-LLM-005",
                               f"HTTP {resp.status_code}（请求被拒）：{snippet}", ctx)
 
+        # ── SSE 解析 ──
+        # 服务端方言：data: {"type": "conv"|"delta"|"done"|"stopped"|...}。
+        # conv 是首帧（含 conversation_id），立即持久化 —— 即使后面断流，
+        # 下一轮也能续上同一个服务端会话，不会把本轮问题孤立新会话。
+        if resp.encoding is None:
+            resp.encoding = "utf-8"
+        full: list[str] = []
+        server_conv = ""
+        got_done = False
         try:
-            data = resp.json()
-        except Exception as exc:
-            raise EC.AppError("E-LLM-008",
-                              f"响应不是合法 JSON：{resp.text[:200]}") from exc
-
-        choices = data.get("choices") or []
-        if not choices:
-            err = (data.get("error") or {})
-            raise EC.AppError("E-LLM-008",
-                              f"响应里没有 choices：{str(data)[:300]}",
-                              {"error.message": err.get("message", "") if isinstance(err, dict) else ""})
-        return (choices[0].get("message") or {}).get("content", "").strip()
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[len("data:"):].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    evt = json.loads(raw)
+                except Exception:
+                    continue        # 坏帧忽略：不让一条脏帧毁掉整条回复
+                if not isinstance(evt, dict):
+                    continue
+                typ = evt.get("type")
+                if typ == "conv":
+                    cid = str(evt.get("conversation_id") or "")
+                    if cid:
+                        server_conv = cid
+                        if scope and self.conv_store is not None:
+                            self.conv_store.set_server_conversation_id(scope, cid)
+                elif typ == "delta":
+                    full.append(str(evt.get("content") or ""))
+                elif typ in ("done", "stopped"):
+                    # done 也带 conversation_id：conv 帧缺失时兜底持久化
+                    if not server_conv:
+                        cid = str(evt.get("conversation_id") or "")
+                        if cid and scope and self.conv_store is not None:
+                            self.conv_store.set_server_conversation_id(scope, cid)
+                    got_done = True
+                    break
+                # 其余事件（mode/image/tool/propose/panel/record/progress/
+                # assistant_emotion/assistant_segment_begin）对 QQ 文本通道无意义，忽略。
+        except (requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ReadTimeout) as exc:
+            raise EC.AppError("E-LLM-014", f"回复流中途断开：{exc}",
+                              {"url": self.url, "已收字数": sum(len(x) for x in full),
+                               "scope": scope or ""}) from exc
+        finally:
+            resp.close()
+        if not got_done:
+            raise EC.AppError("E-LLM-014",
+                              "流结束但未收到 done 帧，回复可能不完整（本条不发送）",
+                              {"url": self.url, "已收字数": sum(len(x) for x in full),
+                               "scope": scope or ""})
+        return "".join(full).strip()
 
 
 # ============================================================ QQ 窗口驱动
@@ -3627,6 +3714,8 @@ class Agent:
         self.llm = LLMClient(cfg)
         self.ocr = OcrReader(cfg)
         self.store = ConversationStore(cfg)
+        # 陪伴通道：服务端会话 id 按 scope 持久化（conv 帧 → 档案，重启续会话）
+        self.llm.conv_store = self.store
         self.deb = Debouncer(cfg)
         self.queue = ReplyQueue(cfg)
         self.scope = ""
@@ -3773,6 +3862,8 @@ class Agent:
             n = len(hist)
             hist.clear()
             self.store.deactivate_continuous(scope)
+            # 服务端会话一并忘掉：下一轮不带 conversation_id，服务端另起新会话
+            self.store.set_server_conversation_id(scope, "")
             if c.get("reset_clears_pending", True):
                 # 缓冲里那几条还没结算。不丢掉的话，几秒后它们照样会被送给 AI，
                 # 用户看到的就是「说了 reset，它还在回我刚才的话」。
@@ -5176,7 +5267,7 @@ class Agent:
                 # teach/reset/防抖的本地账本（不再上行 build_messages）。
                 reply = self._generate_via_server(scope, hist)
             else:
-                reply = self.llm.chat(hist.build_messages())
+                reply = self.llm.chat(hist.build_messages(), scope=scope)
         except EC.AppError as exc:
             # 模型侧的错误已经按状态码分类好了（密钥/地址/限流/超时/服务端…），
             # 直接透传，不要再包一层「模型调用失败」把码盖掉。

@@ -942,6 +942,12 @@ def _cu_actions(a: argparse.Namespace) -> dict:
     out: dict = {"attached": False, "error": "", "code": ""}
     cfg = _agent.load_config()
     qw = _agent.QQWindow(cfg)
+    # 一次性宿主进程是 cu/hosted.py 和 CLI 共用的发送落点。
+    # cu 那条路上面还有 GatedExecutor，但 `--send-text` 可以被直接调用 ——
+    # 所以底层这一层必须自己再挡一次（白名单唯一来源仍是 config 的 cu 节）。
+    qw.set_send_allow([s.strip() for s in
+                       ((cfg.get("cu") or {}).get("open_chat_allow") or [])
+                       if isinstance(s, str) and s.strip()])
     if not qw.attach():
         code, ctx = qw.diagnose_attach()
         out["code"] = code or "E-QQ-003"

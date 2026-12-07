@@ -137,6 +137,12 @@ def make_cfg(tmpdir: str) -> dict:
         "discovery": {"state_file": os.path.join(tmpdir, "rotation.json")},
         "queue": {"jitter_seconds": 0.0, "min_interval_seconds": 0.0,
                   "max_replies_per_minute": 600},
+        # 本文件全部用例都在验证「发现 → 总读取 → 生成」这条链路本身，
+        # 不是验证白名单。而 agent 的常驻路径对空名单是 **fail-closed**
+        # （名单就是授权书，没授权书谁都不发）—— 不在这里显式授权，
+        # 所有用例都会被 GATE 挡在发现阶段，红成一片。
+        # 白名单本身的判定另有覆盖（见 make_cfg 的调用方与 gate 单测）。
+        "cu": {"open_chat_allow": ["阿离", "群A", "自己人", "用户"]},
     })
 
 

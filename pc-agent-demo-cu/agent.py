@@ -2396,6 +2396,12 @@ class QQWindow:
         # 于是用户原来的窗口就被我们顶掉了 —— 存下来交给输入路径用完即还。
         # 不存的话 type_text 只会把前台「还」给 QQ 自己（它那时看到的前台就是 QQ）。
         self.fg_before_switch: int = 0
+        #: 发送白名单。`None` = 不启用（人工调试工具、attach 面保持原语义）；
+        #: 列表 = 只有名单内会话能写能发，空列表 = fail-closed（谁都不发）。
+        #: 由 `Agent.__init__` 从 cfg 的 `cu.open_chat_allow` 注入 —— 见
+        #: `set_send_allow()` 的说明：所有发送最终都汇聚到 send_text / type_text，
+        #: 这里才是真正挡得住「某条没人想到的路径」的那一道。
+        self.send_allow: list[str] | None = None
         self.ocr = OcrReader(cfg)
         self._ocr_warned = False
         #: 上一次写入走的是哪一档（零激活 / focus / focus+渲染层）。
@@ -2990,6 +2996,40 @@ class QQWindow:
         self._note_write_route("clipboard", "普通桌面自动选择", forced=False)
         return "clipboard"
 
+    def set_send_allow(self, allow: list[str] | None) -> None:
+        """注入发送白名单（`None` = 关闭这道闸）。
+
+        ## 为什么闸要落到 QQWindow 这一层
+
+        2026-12-07 的实际教训：`cu/gate.py` 的 GatedExecutor 只包住
+        CLI / qq-bridge / qq-cu 那条路，而 **agent.py 里还有几条直接调
+        QQWindow 的路径**（常驻 deliver、`send_once()` 调试命令、
+        `hostagent --send-text`）。只在 deliver 前面加校验，等于默认
+        「以后不会有人再加一条新路径」—— 这种假设在本项目已经失效过一次。
+
+        所以最终收口放在 `type_text()` / `send_text()`：不管调用者是谁、
+        从哪进来，只要要往当前会话写或发，就必须过这里。
+        `None` 保留给人工工具（它们的语义是「人盯着屏幕操作」）；
+        Agent 构造时一定会注入真实名单，且空名单 = fail-closed。
+        """
+        self.send_allow = allow
+
+    def _send_allowed_here(self, expect_title: str = "") -> tuple[bool, str]:
+        """当前（或指定）会话是否允许写入/发送。返回 (是否放行, 目标标题)。
+
+        判据与 `cu.gate.target_allowed` 完全一致（互为子串即命中），
+        刻意不另写一套 —— 两处判据一旦漂移，就会出现「闸说不行、这里说行」。
+        """
+        if self.send_allow is None:
+            return True, ""                     # 闸未启用（人工工具）
+        target = (expect_title or self.dialog_title or "").strip()
+        if not self.send_allow:                 # 空名单 = 授权书没写 = 谁都不发
+            return False, target
+        if not target:
+            return False, target                # 拿不到标题 = fail-closed
+        # 与 cu.gate.target_allowed 同语义
+        return (any(a in target or target in a for a in self.send_allow), target)
+
     def type_text(self, text: str) -> bool:
         """
         把文本写进输入框：聚焦 → 清空 → 剪贴板粘贴。**只写不发送**。
@@ -3008,6 +3048,18 @@ class QQWindow:
         # clipboard = V1 原路：抢前台 → 剪贴板 → Ctrl+V（服务用户桌面上的 QQ）
         # wmchar    = V2 新路：窗口消息直投（服务隐藏桌面上的 QQ，见 _type_via_wmchar）
         # auto      = 按当前桌面自己选（默认，见 DEFAULT_CONFIG 里那段说明）
+        #
+        # ⚠️ 写之前再过一次白名单：即使调用方忘了校验（或未来新增了一条路径），
+        # 也绝不能把字打进非授权会话的输入框 —— 打进去之后只差「有没有人按发送」。
+        _ok_write, _tgt = self._send_allowed_here()
+        if not _ok_write:
+            report("E-CU-004",
+                   f"写入被底层白名单闸拦截：目标「{_tgt or '（未知）'}」不在允许名单"
+                   f"（{'、'.join(self.send_allow or []) or '空=fail-closed'}）",
+                   ctx={"闸": "type_text", "目标": _tgt,
+                        "修复": "把会话加入 config.json 的 cu.open_chat_allow"})
+            self.last_send_code = "E-CU-004"
+            return False
         if self._route_write_mode() == "wmchar":
             return self._type_via_wmchar(text)
 
@@ -3261,6 +3313,18 @@ class QQWindow:
         """
         want = text.strip()
         self.last_send_code = ""
+        # ---- 最底层白名单闸：所有发送路径的唯一收口 ----
+        # 放在最前面，连 `resume=True`（跳过重写、直接补按发送）也要过 ——
+        # 那条路不经过 type_text，是“只顾着加 send_text 闸”时最容易漏掉的分支。
+        _ok_send, _tgt = self._send_allowed_here(expect_title)
+        if not _ok_send:
+            report("E-CU-004",
+                   f"发送被底层白名单闸拦截：目标「{_tgt or '（未知）'}」不在允许名单"
+                   f"（{'、'.join(self.send_allow or []) or '空=fail-closed'}）",
+                   ctx={"闸": "send_text", "目标": _tgt, "resume": bool(resume),
+                        "修复": "把会话加入 config.json 的 cu.open_chat_allow"})
+            self.last_send_code = "E-CU-004"
+            return False
         # ---- 写入前：标题必须持续命中目标（挡「点开后后被别人切走」的时序竞态）----
         if expect_title:
             cur, stable, seen = self.wait_title_stable(expect_title)
@@ -3508,6 +3572,10 @@ class Agent:
         self.dry_run = dry_run
         self.no_send = no_send      # 彩排模式：走完全链路但不真的发出
         self.qq = QQWindow(cfg)
+        # 把白名单注入到最底层写入点（type_text / send_text）。
+        # 这一层不依赖任何上层调用者是否记得检查 —— 2026-12-07 之前，
+        # send_once() 和 hostagent --send-text 都是绕过 GatedExecutor 的直连发送。
+        self.qq.set_send_allow(self._allow_names())
         self.llm = LLMClient(cfg)
         self.ocr = OcrReader(cfg)
         self.store = ConversationStore(cfg)
@@ -3532,6 +3600,8 @@ class Agent:
         # 我们自己刚发出去的原文。用途只有一个：万一模型回了句以 `.ai` 开头的话，
         # 它会被读回来当成「我方消息」，进而被当成指令 —— 那就成了自己触发自己。
         self._own_sent = collections.deque(maxlen=30)
+        # 白名单闸：已经提示过「不在名单里」的会话名，避免每轮扫描刷屏。
+        self._gate_noted: set[str] = set()
 
     # ---------------------------------------------------- 会话身份
     def _uids(self):
@@ -3714,6 +3784,10 @@ class Agent:
                         or scope.partition(":")[2] or "(未命名会话)")
         uin = ident.get("uin") or self._uids().uin_of(display_name)
 
+        if not self._target_allowed(display_name):
+            self._gate_skip(display_name, "指令回执：不排入队列")
+            return
+
         item = self.queue.get(scope)
         if item is None:
             item = self.queue.submit(scope, display_name, uin, text="", wait_seconds=0.0)
@@ -3856,6 +3930,13 @@ class Agent:
     def step(self) -> int:
         """读一轮新消息并入队，返回本轮收下的条数（真正调模型在 flush）。"""
         self.qq.refresh_layout()
+        # ---- 白名单闸（第二道：当前打开会话的实时路径）----
+        # 这一条以前完全漏了：discover() 会跳过「当前已打开的会话」（交给这里处理），
+        # 于是只要窗口停在一个未授权群上，step() 就会照读照回，绕开所有名单。
+        title = (self.qq.dialog_title or "").strip()
+        if not title or not self._target_allowed(title):
+            self._gate_skip(title or "(无标题)", "实时路径：不读取、不入队")
+            return 0
         self._sync_scope()
         msgs = self.qq.read_messages()
         fresh = self.qq.split_new(msgs, self.scope)
@@ -4014,6 +4095,13 @@ class Agent:
 
         log("AGG", f"聚合 {len(batch)} 条消息 → 1 个待回复项入队")
 
+        # ---- 白名单闸（第三道：实时路径入队前）----
+        # step() 已经挡过一次；这里是兜底 —— 万一有别的入口把消息塞进了 deb，
+        # 也不能让它落成队列项（落成队列项就等于会调模型、会发）。
+        if not self._target_allowed(display_name):
+            self._gate_skip(display_name, "实时路径入队前：丢弃本批聚合")
+            return False
+
         if self.dry_run:
             # dry-run 的语义是「记录，但不调模型、不入队、不发送」。
             # 所以这里必须把聚合结果写进上下文 —— 否则下面 dump 出来的还是旧位置，
@@ -4033,6 +4121,40 @@ class Agent:
         log("QUE", self.queue.snapshot())
         self.store.save()
         return True
+
+    # ==================================================== 白名单闸（常驻路径专用）
+    def _allow_names(self) -> list[str]:
+        """白名单唯一来源：config.json 的 `cu.open_chat_allow`，与 cu/gate.py 同一份。
+
+        为什么 agent 要自己再读一次（而不是依赖 create_executor 的包装）：
+        常驻回复循环走的是 `QQWindow` 直连，**根本不经过** `GatedExecutor`。
+        2026-12-07 实测过这个缺口：config 里写了 5 个白名单，discovery 仍把
+        954 条未读的「散题书院」入队并生成了回复 —— 白名单只保护了
+        CLI / qq-bridge / qq-cu 那几条路。
+        """
+        from cu.gate import gates_from_cfg
+        open_allow, _ = gates_from_cfg(self.cfg)
+        return open_allow
+
+    def _target_allowed(self, name: str) -> bool:
+        """该会话是否允许**自主收发**。hosted 面 fail-closed：名单为空 = 谁都不发。
+
+        匹配语义刻意复用 `cu.gate.target_allowed`（互为子串即命中），
+        避免这里和闸那边各写一套、两处判据漂移。
+        """
+        from cu.gate import target_allowed
+        allow = self._allow_names()
+        if not allow:
+            return False
+        return target_allowed(name, allow)
+
+    def _gate_skip(self, name: str, where: str) -> None:
+        """未授权会话只提示**第一次**，避免每 2 秒扫一次就刷一行日志。"""
+        if name in self._gate_noted:
+            return
+        self._gate_noted.add(name)
+        log("GATE", f"{name!r} 不在 cu.open_chat_allow 白名单 → 跳过（{where}）"
+                    f"｜白名单={self._allow_names() or '(空=fail-closed)'}")
 
     # ==================================================== 发现（只扫列表，不碰前台）
     def _discovery_wait(self, scope: str) -> float:
@@ -4085,6 +4207,13 @@ class Agent:
             for s in qqid.list_sessions(self.qq.win):
                 if s.display_name == display_name:
                     self._rot().set_fp(s.key, s.fingerprint())
+                    # ---- 必须落盘（2026-12-07 修复重复回复）----
+                    # 只 `set_fp` 是改内存。发送成功后进程一旦死掉，磁盘上还是
+                    # 「发送前」的旧指纹 → 重启后 `discover()` 看到「指纹变了」
+                    # → 又把这个会话当成有新消息入队 → 重复回复一次。
+                    # `discover()` 末尾有 `rot.save()`，但它只在**本轮真的入队了**
+                    # 时才执行；发送成功这条路径没有走到那里。
+                    self._rot().save()
                     return
         except Exception as exc:
             report_exc(exc, "E-UIA-002", ctx={"阶段": "发送后重采指纹", "后果": "可能把自己刚发的那条误判成新消息"})
@@ -4129,6 +4258,14 @@ class Agent:
 
         for s in sessions:
             if not s.display_name:
+                continue
+            # ---- 白名单闸（第一道：发现阶段）----
+            # 放在 `set_fp` 和任何入队动作**之前**：未授权会话连指纹都不记，
+            # 免得它后续因为「指纹变化」反复出现在扫描结果里。
+            # 2026-12-07 之前这里没有校验，954 条未读的「散题书院」就是这样
+            # 被入队、生成回复、并写进了输入框的。
+            if not self._target_allowed(s.display_name):
+                self._gate_skip(s.display_name, "发现阶段：不入队、不读正文")
                 continue
             if cur_title and s.display_name == cur_title:
                 continue                    # 已打开的会话交给 step() 的实时路径
@@ -4385,6 +4522,17 @@ class Agent:
         if item is None:
             return False
 
+        # ---- 白名单闸（第四道：出队即校验，不通过直接撤单）----
+        # 这一道是「历史脏数据」的兜底：磁盘上的 pending-replies.json 可能是在
+        # 加闸之前落下的（比如 2026-12-07 的 group:散题书院）。不校验就会
+        # 在重启后照着老队列继续读、继续生成、继续发。
+        # 这里用 drop 而不是 requeue —— 未授权的项永远不该被服务，
+        # 留在队列里只会每轮重试一次、白刷日志。
+        if not self._target_allowed(item.display_name):
+            self._gate_skip(item.display_name, "队列出队：直接撤单，不读不生成不发")
+            self.queue.drop(item.scope, aborted=True)
+            return False
+
         # ---- 阶段一：读 + 生成（不发送，因此不需要风控放行）----
         if not item.prepared:
             self.prepare(item)          # 失败时 prepare 内部已经撤单或重排
@@ -4402,6 +4550,20 @@ class Agent:
             self._last_msg_key = item.keys[-1] if item.keys else ""
             self._refresh_fp(item.display_name)     # 别把自己发的那条当成新消息
             self._carry_over(sent)                  # 迟到的消息结转成新的一条
+            # ---- 发送成功必须**立刻**落盘（2026-12-07 修复重复回复）----
+            #
+            # `prepare()` 在生成回复时就调过 `_save_pending()`，磁盘上从此留着一条
+            # 「已备好、待发送」的记录。发送成功后这里只 `queue.drop()`（只改内存），
+            # 磁盘那份**还在**。于是出现过一个很隐蔽的重复发送：
+            #
+            #   01:06:42 prepare 落盘 → 01:06:44 deliver 成功 → drop（内存）
+            #   → 01:09 进程死亡（磁盘仍留着那条待发）
+            #   → 01:19 重启 _load_pending() 把它捞回来 → **又发了一遍**
+            #
+            # 修法就是这一行：`drop` 之后立刻把队列写回磁盘。
+            # `_refresh_fp` 内部也会落盘，但那是在「能拿到会话列表」时才生效；
+            # 不能把「不重复」押在那个条件上。
+            self._save_pending()
         else:
             # ⚠️ **不丢弃已生成的回复**，也不撤单。
             #
@@ -4623,16 +4785,56 @@ class Agent:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             n = self.queue.load_state(data)
-            if n:
+            # ---- 恢复后去重：已经发出去的项不许再发一次（2026-12-07）----
+            #
+            # 上面两个修复（发送成功后落盘、`_refresh_fp` 落盘）已经把正常路径堵住了。
+            # 这一层防的是「落盘本身没成功」的极端情况（磁盘写失败、进程在
+            # `drop` 与 `_save_pending` 之间被 kill -9）。
+            #
+            # 判据用「history 里是否已有一条位置完全相同的 assistant 消息」：
+            # `deliver()` 发送成功后会往 history 里 push 一条 `source="auto"` 的
+            # assistant 记录，而 history 是**持久化**的。所以只要这条回复真的发出去过，
+            # 重启后它的位置一定能在该 scope 的历史里找到。
+            # 宁可漏发也不重发：漏发可以人工补，重发是当着人面刷屏。
+            stale = []
+            for it in list(self.queue.items):
+                if not (it.prepared and (it.reply or "").strip()):
+                    continue
+                want = it.reply.strip()
+                try:
+                    # 用 `_book` 判存在性，不走 `history()`：后者会顺手创建空 scope，
+                    # 恢复阶段凭空多出几个空会话没有意义。
+                    row = self.store._book.get(it.scope)
+                    already = any(
+                        (m.get("role") == "assistant"
+                         and (m.get("content") or "").strip() == want)
+                        for m in (row["history"]._items if row else []))
+                except Exception:            # noqa: BLE001
+                    already = False           # 读历史失败时不阻断正常恢复
+                if already:
+                    stale.append((it.scope, it.display_name, len(want)))
+                    self.queue.drop(it.scope, aborted=True)
+            if stale:
+                report("E-SEND-018",
+                       f"恢复队列时发现 {len(stale)} 条**已经发过**的待回复，已丢弃（防重复发送）",
+                       ctx={"清单": "；".join(f"{dn}({ln}字)" for _, dn, ln in stale[:5]),
+                            "判据": "该 scope 的历史里已存在位置完全相同的 assistant 消息",
+                            "说明": "通常是上次发送成功后进程在落盘前被杀；"
+                                    "这条回复实际已经送达，不该再发一遍"})
+                self._save_pending()
+            # 报「**实际留下来**的条数」，不是磁盘上的原始条数 ——
+            # 上面可能刚用 E-SEND-018 丢掉几条已发过的，报原始 n 会自相矛盾。
+            kept = len(self.queue.items)
+            if kept:
                 ready = sum(1 for it in self.queue.items if it.prepared)
                 report("E-SEND-015",
-                       f"从磁盘恢复了 {n} 条没做完的待回复（其中 {ready} 条已生成好回复）",
+                       f"从磁盘恢复了 {kept} 条没做完的待回复（其中 {ready} 条已生成好回复）",
                        ctx={"文件": path,
                             "清单": "；".join(f"{it.display_name}"
                                               f"({'已生成' if it.prepared else '待读'}"
                                               f"{'/已粘进输入框' if it.drafted else ''})"
                                               for it in self.queue.items[:5])})
-            return n
+            return kept
         except Exception as exc:
             report_exc(exc, "E-PATH-003", ctx={"阶段": "恢复待发队列"})
             return 0
@@ -4822,6 +5024,13 @@ class Agent:
     def deliver(self, item, reply: str) -> bool:
         """带租约的发送事务：切会话 → 身份复核 → 捕获签名 → 写入 → 复核签名 → 发送。"""
         scope = item.scope
+        # ---- 白名单闸（第五道，也是最后一道硬闸）----
+        # 前面四道都在「入队 / 出队」层面；这一道在**真正写入 QQ 输入框之前**。
+        # 它的存在理由很直接：只要有一条路径绕过了前面任何一道，这里必须兜住 ——
+        # 一旦 type_text 把字打进非授权会话，就只剩「会不会被手滑按到发送」的区别了。
+        if not self._target_allowed(item.display_name):
+            self._gate_skip(item.display_name, "发送前硬闸：拒绝写入输入框")
+            return False
         # 这一整段都要抢前台、写剪贴板、发按键，还带若干固定 sleep，天生是秒级的。
         # 上限给 30s，让心跳的 stale 判定知道「这里慢是正常的」。
         set_phase("发送", 30, target=item.display_name)
@@ -5991,6 +6200,12 @@ def send_once(cfg: dict, text: str, force: bool = False) -> int:
         print("    要放开：把 config.json 的 chat.private_chat_only 改成 false，或临时加 --force。")
         return 2
 
+    # 人工调试命令同样受白名单约束：它是 CLI 入口，AI 也能调，
+    # 不能成为绕过所有闸的后门。要发到名单外，先改 config 的
+    # cu.open_chat_allow —— 那是唯一授权来源。
+    qq.set_send_allow([s.strip() for s in
+                       ((cfg.get("cu") or {}).get("open_chat_allow") or [])
+                       if isinstance(s, str) and s.strip()])
     ok = qq.send_text(text)
     print(f"\n[{'✓' if ok else 'X'}] send_text 返回 {ok}")
     if ok:
